@@ -2,42 +2,122 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <link rel="icon" href="/src/assets/octodesk.svg" />
     <link rel="stylesheet" href="/src/styles.css" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Tauri App</title>
-    <script type="module" src="/src/main.ts" defer></script>
+    <title>OctoDesk · Mock Playground</title>
+    <script type="module" src="/src/main.ts"></script>
   </head>
 
   <body>
-    <main class="container">
-      <h1>Welcome to Tauri</h1>
-
-      <div class="row">
-        <a href="https://vite.dev" target="_blank">
-          <img src="/src/assets/vite.svg" class="logo vite" alt="Vite logo" />
-        </a>
-        <a href="https://tauri.app" target="_blank">
-          <img
-            src="/src/assets/tauri.svg"
-            class="logo tauri"
-            alt="Tauri logo"
-          />
-        </a>
-        <a href="https://www.typescriptlang.org/docs" target="_blank">
-          <img
-            src="/src/assets/typescript.svg"
-            class="logo typescript"
-            alt="typescript logo"
-          />
-        </a>
+    <header class="toolbar">
+      <img src="/src/assets/octodesk.svg" alt="" width="37" height="37" />
+      <h1>OctoDesk</h1>
+      <span class="subtitle">Mock Playground</span>
+      <div class="tools">
+        <label class="switch" title="Highlight visible window edges">
+          <input id="edges" type="checkbox" role="switch" />
+          <span>Show edges</span>
+        </label>
+        <button id="reset" title="Reset layout" aria-label="Reset layout">
+          <svg viewBox="0 0 24 24"><path d="M3 5v6h6M3.4 11a8.6 8.6 0 1 1 2.3 7.3"/></svg>
+          <span>Reset layout</span>
+        </button>
+        <button id="fullscreen" title="Enter fullscreen" aria-label="Enter fullscreen">
+          <svg viewBox="0 0 24 24">
+            <path d="M8 4H4v4m12-4h4v4M4 16v4h4m12-4v4h-4"/>
+            <path d="M4 8h4V4m12 4h-4V4M8 20v-4H4m12 4v-4h4"/>
+          </svg>
+        </button>
       </div>
-      <p>Click on the Tauri logo to learn more about the framework</p>
+    </header>
 
-      <form class="row" id="greet-form">
-        <input id="greet-input" placeholder="Enter a name..." />
-        <button type="submit">Greet</button>
-      </form>
-      <p id="greet-msg"></p>
+    <main id="desktop" aria-label="Simulated desktop">
+      <canvas id="wallpaper" aria-hidden="true"></canvas>
+
+      <article id="notes" aria-label="Notes">
+        <div class="paper">
+          <h2>Field notes
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M2 6q2 2.3 5 0t5 0 5 0 5 0M2 12q2 2.3 5 0t5 0 5 0 5 0M2 18q2 2.3 5 0t5 0 5 0 5 0"/>
+            </svg>
+          </h2>
+          <p>Octopuses have <mark>three hearts</mark> and blue blood. They can change color in the blink of an eye.</p>
+          <div class="checklist">
+            <label><input type="checkbox" checked /> <span>Map the reef</span></label>
+            <label><input type="checkbox" /> <span>Collect shells</span></label>
+            <label><input type="checkbox" /> <span>Sketch an octopus</span></label>
+          </div>
+        </div>
+      </article>
+
+      <article id="code" aria-label="Code editor">
+        <div class="editor">
+          <pre><code><span><b>const</b> octopus <b>=</b> {</span>
+<span>  name: <em>"Inky"</em>,</span>
+<span>  arms: <i>8</i>,</span>
+<span>  color: <em>"lavender"</em>,</span>
+<span>};</span>
+<span></span>
+<span><b>function</b> <strong>sayHello</strong>() {</span>
+<span>  <b>return</b> <em>"Hello, ocean!"</em>;</span>
+<span>}</span></code></pre>
+          <footer>
+            <svg viewBox="0 0 16 16"><path d="M4 2v9m8-6c0 5-8 1-8 6"/><circle cx="4" cy="13" r="1.8"/><circle cx="12" cy="3" r="1.8"/></svg>
+            main <span>UTF-8</span>TypeScript
+          </footer>
+        </div>
+      </article>
+
+      <article id="chat" aria-label="Chat">
+        <div class="messages">
+          <div><img alt="Maya" src="/src/assets/maya.svg" /><p>Did you see that? 👀</p></div>
+          <div><img alt="You" src="/src/assets/sam.svg" /><p>The little purple dot?</p></div>
+          <div><img alt="Maya" src="/src/assets/maya.svg" /><p>Yeah! Try dragging it.</p></div>
+          <div><img alt="You" src="/src/assets/sam.svg" /><p>So cute! 💜</p></div>
+        </div>
+      </article>
+
+      <canvas id="overlay" aria-hidden="true"></canvas>
+      <button id="circle" aria-label="Test circle. Drag or use arrow keys to move."></button>
     </main>
+
+    <footer id="taskbar" aria-label="Simulated Windows taskbar">
+      <div class="weather" aria-hidden="true">
+        <svg viewBox="0 0 32 32">
+          <circle fill="#ffce54" cx="21" cy="11" r="8"/>
+          <path fill="#f1f7ff" d="M8 27a6 6 0 0 1 0-12 8 8 0 0 1 15 2 5 5 0 0 1 0 10Z"/>
+          <path fill="#b1d5ff" d="M12 27a4 4 0 0 1 0-8 6 6 0 0 1 11.5-1A4.5 4.5 0 0 1 23 27Z"/>
+        </svg>
+        <span>18°C<small>Partly cloudy</small></span>
+      </div>
+      <nav aria-label="Mock windows">
+        <span class="start" aria-hidden="true"></span>
+      </nav>
+      <div class="tray" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></svg>
+        <svg viewBox="0 0 24 24"><path d="M2 8a15 15 0 0 1 20 0M5 12a10.5 10.5 0 0 1 14 0M8 16a6 6 0 0 1 8 0"/><circle cx="12" cy="20" r="1"/></svg>
+        <svg viewBox="0 0 24 24"><path d="M3 9v6h4l6 5V4L7 9ZM16 9a5 5 0 0 1 0 6m3-9a9 9 0 0 1 0 12"/></svg>
+        <svg viewBox="0 0 24 24"><rect x="1" y="6" width="19" height="12" rx="2"/><path d="M23 10v4"/><rect x="4" y="9" width="13" height="6" rx="1" fill="currentColor" stroke="none"/></svg>
+        <time>9:41 AM<br />6/18/2026</time>
+      </div>
+    </footer>
+
+    <template id="titlebar">
+      <header>
+        <span class="app-icon" aria-hidden="true"></span>
+        <h2></h2>
+        <button data-action="minimize" title="Minimize" aria-label="Minimize">
+          <svg viewBox="0 0 16 16"><path d="M2 8h12"/></svg>
+        </button>
+        <button data-action="maximize" title="Maximize" aria-label="Maximize">
+          <svg viewBox="0 0 16 16"><rect x="2.5" y="2.5" width="11" height="11" rx="1.5"/></svg>
+          <svg viewBox="0 0 16 16"><rect x="2" y="5" width="9" height="9" rx="1"/><path d="M5 3V2h9v9h-1"/></svg>
+        </button>
+        <button data-action="close" title="Close" aria-label="Close">
+          <svg viewBox="0 0 16 16"><path d="m3 3 10 10M13 3 3 13"/></svg>
+        </button>
+      </header>
+    </template>
   </body>
 </html>
