@@ -1,8 +1,8 @@
-import type { WindowId, WindowSnapshot } from "./desktop";
+import type { WindowSnapshot } from "./desktop";
 import type { Point } from "./geometry";
 
 export interface VisibleEdge {
-  windowId: WindowId;
+  windowId: string;
   side: "top" | "right" | "bottom" | "left";
   start: Point;
   end: Point;
@@ -24,7 +24,7 @@ function subtract(spans: Span[], from: number, to: number): Span[] {
 }
 
 /** Visible portions of the rectangular window borders, in work-area coordinates. */
-export function visibleEdges(windows: WindowSnapshot[]): VisibleEdge[] {
+export function visibleEdges(windows: (Pick<WindowSnapshot, "bounds" | "state"> & { id: string })[]): VisibleEdge[] {
   const open = windows.filter(win => win.state === "open");
   const edges: VisibleEdge[] = [];
   open.forEach(({ id, bounds }, index) => {

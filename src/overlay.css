@@ -1,0 +1,35 @@
+html, body, canvas {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  user-select: none;
+  touch-action: none;
+}
+
+canvas { display: block; cursor: grab; }
+canvas:active { cursor: grabbing; }
+canvas.sprite { image-rendering: pixelated; }
+
+button {
+  position: absolute;
+  /* Keep the entire close target inside the circle's native hitbox. */
+  top: 12.5%;
+  right: 18.75%;
+  width: 25%;
+  height: 25%;
+  padding: 0;
+  color: white;
+  background: #302452;
+  border: 1.5px solid white;
+  border-radius: 50%;
+  cursor: pointer;
+}
+
+button svg { display: block; margin: auto; }
+button:hover { background: #ce3654; }
+
+@media (hover: hover) {
+  body:not(:hover) button { visibility: hidden; }
+}

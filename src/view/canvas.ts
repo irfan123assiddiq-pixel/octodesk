@@ -1,5 +1,5 @@
 import type { DesktopSnapshot } from "../simulation/desktop";
-import { visibleEdges } from "../simulation/edges";
+import type { VisibleEdge } from "../simulation/edges";
 import { pixelSize, type Circle, type Size } from "../simulation/geometry";
 
 export function sizeCanvas(ctx: CanvasRenderingContext2D, area: Size, dpi: number) {
@@ -9,7 +9,9 @@ export function sizeCanvas(ctx: CanvasRenderingContext2D, area: Size, dpi: numbe
   ctx.setTransform(pixels.width / area.width, 0, 0, pixels.height / area.height, 0, 0);
 }
 
-function drawCircle(ctx: CanvasRenderingContext2D, { x, y, radius }: Circle) {
+export function drawCircle(
+  ctx: CanvasRenderingContext2D, { x, y, radius }: Circle, { shadow = true } = {},
+) {
   ctx.save();
   ctx.translate(x, y);
   ctx.scale(radius / 36, radius / 36);
@@ -26,9 +28,11 @@ function drawCircle(ctx: CanvasRenderingContext2D, { x, y, radius }: Circle) {
   body.addColorStop(.46, "#be94ff");
   body.addColorStop(.89, "#8854f6");
   body.addColorStop(1, "#b08aff");
-  ctx.shadowColor = "#45269199";
-  ctx.shadowBlur = 15 * window.devicePixelRatio;
-  ctx.shadowOffsetY = 6 * window.devicePixelRatio;
+  if (shadow) {
+    ctx.shadowColor = "#45269199";
+    ctx.shadowBlur = 15 * window.devicePixelRatio;
+    ctx.shadowOffsetY = 6 * window.devicePixelRatio;
+  }
   oval(0, 0, 35, 35, body);
   ctx.shadowColor = "transparent";
   ctx.strokeStyle = "#fffaff";
@@ -81,23 +85,24 @@ function drawHint(ctx: CanvasRenderingContext2D, { circle, windows }: DesktopSna
 }
 
 export function drawOverlay(
-  ctx: CanvasRenderingContext2D, snapshot: DesktopSnapshot, showEdges: boolean, hint: boolean,
+  ctx: CanvasRenderingContext2D, snapshot: DesktopSnapshot, edges: readonly VisibleEdge[], hint: boolean,
+  testCircle: boolean,
 ) {
   ctx.clearRect(0, 0, snapshot.workArea.width, snapshot.workArea.height);
-  if (showEdges) {
+  if (edges.length) {
     ctx.save();
     ctx.lineWidth = 3;
     ctx.strokeStyle = "#34ffe3";
     ctx.shadowColor = "#004a59";
     ctx.shadowBlur = 5;
     ctx.beginPath();
-    for (const { start, end } of visibleEdges(snapshot.windows)) {
+    for (const { start, end } of edges) {
       ctx.moveTo(start.x, start.y);
       ctx.lineTo(end.x, end.y);
     }
     ctx.stroke();
     ctx.restore();
   }
-  drawCircle(ctx, snapshot.circle);
+  if (testCircle) drawCircle(ctx, snapshot.circle);
   if (hint) drawHint(ctx, snapshot);
 }

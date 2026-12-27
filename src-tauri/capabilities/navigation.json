@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/windows-schema.json",
+  "identifier": "navigation",
+  "description": "Receive the optional navigation map from the local overlay.",
+  "platforms": ["windows"],
+  "windows": ["navigation"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}

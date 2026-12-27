@@ -1,5 +1,5 @@
 import { activeWindow, type DesktopSnapshot, type WindowId } from "../simulation/desktop";
-import { handles, type Handle, type Rect } from "../simulation/geometry";
+import { handles, type Circle, type Handle, type Rect } from "../simulation/geometry";
 
 interface WindowActions {
   raise(id: WindowId): void;
@@ -58,7 +58,7 @@ function position(element: HTMLElement, { x, y, width, height }: Rect) {
   element.style.height = `${height}px`;
 }
 
-export function renderWindows({ windows, circle }: DesktopSnapshot) {
+export function renderWindows({ windows }: DesktopSnapshot) {
   const active = activeWindow(windows);
   windows.forEach(({ id, state, bounds, maximized }, index) => {
     const panel = document.getElementById(id)!;
@@ -74,9 +74,10 @@ export function renderWindows({ windows, circle }: DesktopSnapshot) {
     pin.setAttribute("aria-pressed", String(active === id));
     pin.classList.toggle("closed", state === "closed");
   });
+}
 
-  const { x, y, radius } = circle;
-  position(document.getElementById("circle")!, {
+export function positionHandle(element: HTMLElement, { x, y, radius }: Circle) {
+  position(element, {
     x: x - radius, y: y - radius, width: radius * 2, height: radius * 2,
   });
 }
