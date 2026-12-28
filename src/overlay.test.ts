@@ -140,3 +140,19 @@ it("starts a native drag only on a primary press and closes without requesting f
     ["plugin:window|close", { label: "overlay" }],
   ]);
 });
+
+it.each([{passThrough:true},{noCursor:true},{noMove:true}])("blocks native dragging with %o and restores it on exit",async diagnostics=>{
+  const {canvas,invoke,renderer}=await mountOverlay(1);
+  const status={visible:true,paused:false,testCircle:false,roaming:true};
+  const press=()=>canvas.dispatchEvent(Object.assign(new Event("pointerdown"),{
+    button:0,isPrimary:true,offsetX:40,offsetY:36,
+  }));
+  invoke.mockClear();
+  renderer.onmessage({...status,diagnostics});
+  press();
+  expect(invoke).not.toHaveBeenCalledWith("plugin:window|start_dragging",expect.anything());
+  if (!("noMove" in diagnostics)) expect(invoke).not.toHaveBeenCalledWith("set_overlay_hitbox",expect.anything());
+  renderer.onmessage(status);
+  press();
+  expect(invoke).toHaveBeenCalledWith("plugin:window|start_dragging",{label:"overlay"});
+});

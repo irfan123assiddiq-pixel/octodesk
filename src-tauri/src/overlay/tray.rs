@@ -9,13 +9,16 @@ use tauri::{
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
-use super::input::Update;
+use super::diagnostics::Diagnostics;
+use super::input::{Mode, Update};
 use super::scanner;
 
 const EMERGENCY: &str = "Ctrl+Shift+O";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct OverlayStatus {
+    diagnostics: Diagnostics,
+    preset: scanner::Preset,
     playground: bool,
     inspecting: bool,
     roaming: bool,
@@ -26,6 +29,8 @@ pub struct OverlayStatus {
 }
 
 enum Action {
+    Diagnose(Diagnostics),
+    Performance(scanner::Preset),
     Playground(bool),
     Inspect(bool),
     ToggleRoaming,
@@ -37,6 +42,8 @@ enum Action {
 
 impl OverlayStatus {
     const INITIAL: Self = Self {
+        diagnostics: Diagnostics::OFF,
+        preset: scanner::Preset::Balanced,
         playground: false,
         inspecting: false,
         roaming: true,
@@ -49,6 +56,16 @@ impl OverlayStatus {
         self.visible && !self.paused && !self.playground
     }
 
+    fn input(self) -> Mode {
+        if !self.active() || self.diagnostics.no_cursor {
+            Mode::Off
+        } else if self.diagnostics.pass_through {
+            Mode::Observe
+        } else {
+            Mode::Interactive
+        }
+    }
+
     fn playground_state(self, reset: bool) -> PlaygroundStatus {
         PlaygroundStatus {
             suspended: !self.playground || !self.visible || self.paused,
@@ -58,6 +75,8 @@ impl OverlayStatus {
 
     fn after(mut self, action: Action) -> Self {
         match action {
+            Action::Diagnose(d) => self.diagnostics = d,
+            Action::Performance(value) => self.preset = value,
             Action::Playground(value) => self.playground = value,
             Action::Inspect(value) => self.inspecting = value,
             Action::ToggleRoaming => self.roaming = !self.roaming,
@@ -100,10 +119,17 @@ pub struct Controls {
 }
 
 impl Controls {
-    pub(super) fn can_move(&self) -> bool {
+    pub(super) fn diagnostics(&self) -> Option<Diagnostics> {
+        self.session.lock().ok().map(|s| s.status.diagnostics)
+    }
+
+    pub(super) fn movement(&self) -> Option<Diagnostics> {
         self.session
             .lock()
-            .is_ok_and(|s| s.status.active() && s.status.roaming && !s.status.test_circle)
+            .ok()
+            .map(|s| s.status)
+            .filter(|s| s.active() && s.roaming && !s.test_circle && !s.diagnostics.no_move)
+            .map(|s| s.diagnostics)
     }
 }
 
@@ -164,12 +190,25 @@ fn apply(app: &AppHandle, action: Action) -> Result<(), Box<dyn std::error::Erro
     // Each consumer must still receive the transition if another has gone
     // away, for example while the webview is reloading during development.
     let updates = app.state::<Sender<Update>>();
-    if previous.active() != next.active() {
+    if previous.preset != next.preset
+        || previous.inspecting != next.inspecting
+        || previous.roaming != next.roaming
+        || previous.test_circle != next.test_circle
+    {
         let _ = app
             .state::<Sender<scanner::Update>>()
-            .send(scanner::Update::Active(next.active()));
+            .send(scanner::Update::Profile(
+                next.preset,
+                next.inspecting,
+                !next.roaming || next.test_circle,
+            ));
     }
-    if previous.active() != next.active() && updates.send(Update::Active(next.active())).is_err() {
+    if previous.active() != next.active() || previous.diagnostics != next.diagnostics {
+        let _ = app
+            .state::<Sender<scanner::Update>>()
+            .send(scanner::Update::Policy(next.active(), next.diagnostics));
+    }
+    if previous.input() != next.input() && updates.send(Update::Policy(next.input())).is_err() {
         eprintln!("OctoDesk cursor tracking stopped");
     }
     if let Some(renderer) = renderer
@@ -296,9 +335,13 @@ fn reset_position(app: &AppHandle) {
         }
         return;
     }
+    if session.status.diagnostics.no_move {
+        return;
+    }
+    let scan = !session.status.diagnostics.no_scan;
     drop(session);
     if let Some(window) = app.get_webview_window("overlay")
-        && let Err(error) = scanner::reset(&window)
+        && let Err(error) = scanner::reset(&window, scan)
     {
         eprintln!("Cannot reposition OctoDesk: {error}");
     }
@@ -364,7 +407,7 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
     )?;
     let large =
         CheckMenuItem::with_id(app, "large", "Large pixels (3×)", true, false, None::<&str>)?;
-    let debug = item("navigation", "Debug navigation…")?;
+    let debug = item("navigation", "Debug navigation and performance…")?;
     let desktop = item("desktop", "Desktop Mode")?;
     let playground = item("playground", "Playground Mode")?;
     let automation = CheckMenuItem::with_id(
@@ -374,6 +417,38 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
         true,
         true,
         None::<&str>,
+    )?;
+    let eco = CheckMenuItem::with_id(app, "eco", "Eco (30 FPS)", true, false, None::<&str>)?;
+    let balanced = CheckMenuItem::with_id(
+        app,
+        "balanced",
+        "Balanced (60 FPS)",
+        true,
+        true,
+        None::<&str>,
+    )?;
+    let quality = CheckMenuItem::with_id(
+        app,
+        "quality",
+        "High Quality (60 FPS)",
+        true,
+        false,
+        None::<&str>,
+    )?;
+    let performance =
+        tauri::menu::Submenu::with_items(app, "Performance", true, &[&eco, &balanced, &quality])?;
+    let check = |id, label| CheckMenuItem::with_id(app, id, label, true, false, None::<&str>);
+    let pass = check("diag-pass", "Permanent click-through")?;
+    let cursor = check("diag-cursor", "Disable cursor tracking")?;
+    let movement = check("diag-move", "Disable native window repositioning")?;
+    let uia = check("diag-uia", "Disable UI Automation")?;
+    let capture = check("diag-capture", "Disable screen capture")?;
+    let scan = check("diag-scan", "Disable environmental scanning")?;
+    let diagnostics = tauri::menu::Submenu::with_items(
+        app,
+        "Developer diagnostics (session only)",
+        true,
+        &[&pass, &cursor, &movement, &uia, &capture, &scan],
     )?;
     let menu = Menu::with_items(
         app,
@@ -388,6 +463,8 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
             &circle,
             &analysis,
             &automation,
+            &performance,
+            &diagnostics,
             &debug,
             &separator,
             &quit,
@@ -415,6 +492,23 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
         .tooltip(tooltip)
         .menu(&menu)
         .on_menu_event(move |app, event| match event.id.as_ref() {
+            id if id.starts_with("diag-") => {
+                let Ok(d) = (|| -> tauri::Result<Diagnostics> {
+                    Ok(Diagnostics {
+                        pass_through: pass.is_checked()?,
+                        no_cursor: cursor.is_checked()?,
+                        no_move: movement.is_checked()?,
+                        no_uia: uia.is_checked()?,
+                        no_capture: capture.is_checked()?,
+                        no_scan: scan.is_checked()?,
+                    })
+                })() else {
+                    return;
+                };
+                let _ = reset.set_enabled(!d.no_move);
+                let _ = large.set_enabled(!d.no_move);
+                dispatch(app, Action::Diagnose(d));
+            }
             "desktop" => desktop_mode(app),
             "playground" => {
                 let handle = app.clone();
@@ -424,6 +518,22 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
                         dispatch(&handle, Action::Playground(false));
                     }
                 });
+            }
+            "eco" | "balanced" | "quality" => {
+                use scanner::Preset;
+                let preset = match event.id.as_ref() {
+                    "eco" => Preset::Eco,
+                    "quality" => Preset::Quality,
+                    _ => Preset::Balanced,
+                };
+                for (item, value) in [
+                    (&eco, Preset::Eco),
+                    (&balanced, Preset::Balanced),
+                    (&quality, Preset::Quality),
+                ] {
+                    let _ = item.set_checked(value == preset);
+                }
+                dispatch(app, Action::Performance(preset));
             }
             "navigation" => {
                 let handle = app.clone();
@@ -436,6 +546,13 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
             }
             "roaming" => dispatch(app, Action::ToggleRoaming),
             "large" => {
+                if !app
+                    .state::<Controls>()
+                    .diagnostics()
+                    .is_some_and(|d| !d.no_move)
+                {
+                    return;
+                }
                 let size = if large.is_checked().unwrap_or(false) {
                     240.0
                 } else {
@@ -484,6 +601,33 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_overrides_compose_and_never_grant_capture() {
+        let start = OverlayStatus::INITIAL;
+        assert_eq!(start.input(), Mode::Interactive);
+        let mut d = Diagnostics {
+            pass_through: true,
+            ..Diagnostics::default()
+        };
+        assert_eq!(start.after(Action::Diagnose(d)).input(), Mode::Observe);
+        d.no_cursor = true;
+        assert_eq!(start.after(Action::Diagnose(d)).input(), Mode::Off);
+        assert!(!d.interactive());
+        d.no_cursor = false;
+        d.no_move = true;
+        d.no_uia = true;
+        assert!(!d.capture_allowed(false));
+        assert!(d.capture_allowed(true));
+        d.no_capture = true;
+        assert!(!d.capture_allowed(true));
+        d.no_capture = false;
+        d.no_scan = true;
+        assert!(!d.capture_allowed(true));
+        let state = start.after(Action::Diagnose(d));
+        assert_eq!(state.after(Action::TogglePause).input(), Mode::Off);
+        assert_eq!(state.after(Action::Diagnose(Diagnostics::default())), start);
+    }
 
     #[test]
     fn modes_are_exclusive_and_do_not_cancel_an_emergency() {

@@ -1,5 +1,9 @@
 use std::{
-    sync::mpsc::{Receiver, RecvTimeoutError},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, RecvTimeoutError},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -16,12 +20,60 @@ use windows_sys::Win32::{
     },
 };
 
+use super::diagnostics as stats;
 use super::hitbox::{CanvasCircle, Hitbox};
 
 pub enum Update {
     Paint(Option<CanvasCircle>),
-    Active(bool),
+    Policy(Mode),
     Stop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Interactive,
+    Observe,
+    Off,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Sample {
+    pub position: Option<(i32, i32)>,
+    pub down: bool,
+    rapid_until: Option<Instant>,
+}
+
+impl Sample {
+    pub fn rapid(self) -> bool {
+        self.rapid_until.is_some_and(|until| until > Instant::now())
+    }
+
+    pub(super) fn record(&mut self, position: (i32, i32), down: bool, elapsed: Duration) {
+        if let Some((x, y)) = self.position {
+            let delta = x.abs_diff(position.0).max(y.abs_diff(position.1));
+            if delta >= 9 && f64::from(delta) >= 450. * elapsed.as_secs_f64() {
+                self.rapid_until = Some(Instant::now() + Duration::from_millis(220));
+            }
+        }
+        self.position = Some(position);
+        self.down = down;
+    }
+}
+
+// A single overlay, one producer. Never hold the lock across a Windows call.
+static LATEST: Mutex<Sample> = Mutex::new(Sample {
+    position: None,
+    down: false,
+    rapid_until: None,
+});
+static INTERACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn latest() -> Sample {
+    LATEST.lock().map(|v| *v).unwrap_or_default()
+}
+
+pub(super) fn may_own_press() -> bool {
+    INTERACTIVE.load(Ordering::Acquire) && primary_down()
 }
 
 struct Pointer {
@@ -58,37 +110,93 @@ pub fn start(
             let mut last_paint = Instant::now();
             let mut region = None;
             let mut ignoring = pass_through;
-            let mut active = true;
+            let mut mode = Mode::Interactive;
+            let mut bounds = None;
+            let mut previous = Instant::now();
+            let mut due = previous;
             loop {
-                if circle
-                    .as_ref()
-                    .is_some_and(|c| mask_expired(c.rows.is_some(), last_paint.elapsed()))
+                let now = Instant::now();
+                let tracking =
+                    mode == Mode::Observe || (mode == Mode::Interactive && circle.is_some());
+                if now >= due
+                    && (tracking || !ignoring || region.is_some() && mode != Mode::Interactive)
                 {
-                    circle = None;
-                }
-                let pointer = circle
-                    .as_ref()
-                    .filter(|_| active)
-                    .and_then(|shape| sample(handle as HWND, shape, &mut region));
-                let interval = if pointer.is_some() { 16 } else { 200 };
-                let next = should_ignore(ignoring, pointer);
-                if next != ignoring && window.set_ignore_cursor_events(next).is_ok() {
-                    ignoring = next;
+                    if circle
+                        .as_ref()
+                        .is_some_and(|c| mask_expired(c.rows.is_some(), last_paint.elapsed()))
+                    {
+                        circle = None;
+                    }
+                    let (pointer, interval) =
+                        if mode == Mode::Off || mode == Mode::Interactive && circle.is_none() {
+                            if let Ok(mut slot) = LATEST.lock() {
+                                *slot = Sample::default();
+                            }
+                            (None, 50)
+                        } else {
+                            let result = sample(
+                                handle as HWND,
+                                circle.as_ref(),
+                                &mut region,
+                                &mut bounds,
+                                now - previous,
+                            );
+                            previous = now;
+                            result
+                        };
+                    let next = should_ignore(ignoring, pointer);
+                    if next != ignoring {
+                        stats::count(&stats::STYLES);
+                        if window.set_ignore_cursor_events(next).is_ok() {
+                            ignoring = next;
+                            INTERACTIVE.store(!next, Ordering::Release);
+                        }
+                    }
+                    if mode != Mode::Interactive
+                        && region.is_some()
+                        && set_region(handle as HWND, None).is_some()
+                    {
+                        region = None;
+                    }
+                    due = now + Duration::from_millis(interval);
                 }
 
-                // Block without a timer once click-through is restored. Keep the
-                // last circle so a show/resume works even before the next paint.
-                let update = if ignoring && (!active || circle.is_none()) {
-                    updates.recv().map_err(|_| RecvTimeoutError::Disconnected)
-                } else {
-                    updates.recv_timeout(Duration::from_millis(interval))
-                };
+                // New masks replace each other without rescheduling cursor queries.
+                // Restore click-through before parking, retrying failed transitions.
+                let parked = mode == Mode::Off || mode == Mode::Interactive && circle.is_none();
+                let update =
+                    if ignoring && parked && (region.is_none() || mode == Mode::Interactive) {
+                        updates.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                    } else {
+                        updates.recv_timeout(due.saturating_duration_since(Instant::now()))
+                    };
                 match update {
-                    Ok(Update::Paint(shape)) => {
+                    Ok(Update::Paint(shape)) if mode == Mode::Interactive => {
+                        if shape.is_none()
+                            && let Ok(mut slot) = LATEST.lock()
+                        {
+                            *slot = Sample::default();
+                        }
                         last_paint = Instant::now();
+                        if circle.is_none()
+                            || shape.is_none()
+                            || shape.as_ref().is_some_and(|s| s.rows.is_none())
+                        {
+                            due = last_paint;
+                            bounds = None;
+                        }
                         circle = shape;
                     }
-                    Ok(Update::Active(enabled)) => active = enabled,
+                    Ok(Update::Paint(_)) => {}
+                    Ok(Update::Policy(next)) => {
+                        mode = next;
+                        circle = None;
+                        bounds = None;
+                        due = Instant::now();
+                        if let Ok(mut slot) = LATEST.lock() {
+                            *slot = Sample::default();
+                        }
+                    }
                     Err(RecvTimeoutError::Timeout) => {}
                     Ok(Update::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                 }
@@ -100,37 +208,99 @@ pub fn start(
     Ok(())
 }
 
-fn sample(hwnd: HWND, circle: &CanvasCircle, region: &mut Option<Hitbox>) -> Option<Pointer> {
-    let mut cursor = POINT::default();
-    let mut bounds = RECT::default();
-    // SAFETY: these functions only query our overlay HWND and write to local
-    // output buffers. Tauri's per-monitor DPI awareness keeps both in pixels.
-    unsafe {
-        if IsWindowVisible(hwnd) == 0
-            || GetWindowRect(hwnd, &mut bounds) == 0
-            || GetPhysicalCursorPos(&mut cursor) == 0
-        {
-            return None;
-        }
-    }
-    let hit = circle.physical(bounds.right - bounds.left, bounds.bottom - bounds.top)?;
-    if *region != Some(hit) {
-        set_region(hwnd, hit)?;
-        *region = Some(hit);
-    }
-    // SAFETY: read only the physical primary mouse button, including for
-    // users who swap buttons. No keyboard keys or input history are read.
-    Some(Pointer {
-        inside: hit.contains(
-            (cursor.x, cursor.y),
-            (bounds.left, bounds.top),
-            circle.rows.as_deref(),
-        ),
-        primary_down: primary_down(),
-    })
+fn distance((x, y): (i32, i32), b: RECT) -> u32 {
+    x.abs_diff(x.clamp(b.left, b.right - 1))
+        .max(y.abs_diff(y.clamp(b.top, b.bottom - 1)))
 }
 
-pub(super) fn primary_down() -> bool {
+fn interval(distance: u32, rapid: bool, interactive: bool) -> u64 {
+    match distance {
+        _ if interactive || distance <= 32 => 10,
+        _ if rapid || distance <= 160 => 16,
+        161..=420 => 28,
+        _ => 48,
+    }
+}
+
+fn sample(
+    hwnd: HWND,
+    circle: Option<&CanvasCircle>,
+    region: &mut Option<Hitbox>,
+    cache: &mut Option<(RECT, Instant)>,
+    elapsed: Duration,
+) -> (Option<Pointer>, u64) {
+    let mut cursor = POINT::default();
+    stats::count(&stats::POLLS);
+    // SAFETY: physical coordinates and a local output buffer.
+    if unsafe { GetPhysicalCursorPos(&mut cursor) } == 0 {
+        if let Ok(mut slot) = LATEST.lock() {
+            *slot = Sample::default();
+        }
+        return (None, 50);
+    }
+    let position = (cursor.x, cursor.y);
+    let mut state = latest();
+    state.record(position, primary_down(), elapsed);
+    if let Ok(mut slot) = LATEST.lock() {
+        *slot = state;
+    }
+    let Some(circle) = circle else {
+        return (None, 48);
+    };
+    let interactive = INTERACTIVE.load(Ordering::Acquire);
+    let mut bounds = RECT::default();
+    // A cached rectangle may only reject distant points. Confirm any
+    // possible hit against fresh physical bounds, including during DPI changes.
+    if let Some((old, time)) = *cache
+        && !interactive
+        && time.elapsed() < Duration::from_millis(90)
+        && distance(position, old) > 160
+        && circle.rows.is_some()
+        && region.is_none()
+    {
+        bounds = old;
+    } else {
+        // SAFETY: only our own HWND, local output in physical pixels.
+        if unsafe { IsWindowVisible(hwnd) == 0 || GetWindowRect(hwnd, &mut bounds) == 0 }
+            || bounds.right <= bounds.left
+            || bounds.bottom <= bounds.top
+        {
+            *cache = None;
+            return (None, 50);
+        }
+        *cache = Some((bounds, Instant::now()));
+    }
+    let gap = distance(position, bounds);
+    let delay = interval(gap, state.rapid(), interactive);
+    let mut inside = false;
+    if gap == 0 || region.is_some() || circle.rows.is_none() {
+        let Some(hit) = circle.physical(bounds.right - bounds.left, bounds.bottom - bounds.top)
+        else {
+            return (None, 50);
+        };
+        let ellipse = (!hit.sprite).then_some(hit);
+        if *region != ellipse {
+            if set_region(hwnd, ellipse).is_none() {
+                return (None, 50);
+            }
+            *region = ellipse;
+        }
+        if gap == 0 && !state.down {
+            stats::count(&stats::HITS);
+            inside = hit.contains(position, (bounds.left, bounds.top), circle.rows.as_deref());
+        }
+    }
+    (
+        Some(Pointer {
+            inside,
+            primary_down: state.down,
+        }),
+        delay,
+    )
+}
+
+fn primary_down() -> bool {
+    stats::count(&stats::BUTTONS);
     // SAFETY: query only the configured primary mouse button.
     unsafe {
         let button = if GetSystemMetrics(SM_SWAPBUTTON) == 0 {
@@ -143,14 +313,15 @@ pub(super) fn primary_down() -> bool {
 }
 
 // A native region excludes the transparent corners even between cursor polls.
-fn set_region(hwnd: HWND, hit: Hitbox) -> Option<()> {
+fn set_region(hwnd: HWND, ellipse: Option<Hitbox>) -> Option<()> {
+    stats::count(&stats::REGIONS);
     // SAFETY: SetWindowRgn takes ownership only on success. On failure we
     // release the new GDI region and leave the overlay click-through.
     unsafe {
-        if hit.sprite {
+        let Some(hit) = ellipse else {
             // Clear the old test ellipse. The per-frame sprite mask now gates input.
             return (SetWindowRgn(hwnd, std::ptr::null_mut(), 1) != 0).then_some(());
-        }
+        };
         let region = CreateEllipticRgn(
             (hit.x - hit.radius).round() as i32,
             (hit.y - hit.radius).round() as i32,
@@ -171,6 +342,37 @@ fn set_region(hwnd: HWND, hit: Hitbox) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broad_phase_is_half_open_and_speeds_up_on_approach() {
+        let b = RECT {
+            left: -440,
+            top: -100,
+            right: -240,
+            bottom: 100,
+        };
+        assert_eq!(distance((-440, -100), b), 0);
+        assert_eq!(distance((-241, 99), b), 0);
+        assert_eq!(distance((-240, 99), b), 1);
+        assert_eq!(distance((-380, 100), b), 1);
+        let far = distance((800, 300), b);
+        assert_eq!(interval(far, false, false), 48);
+        assert_eq!(interval(far, true, false), 16);
+        assert_eq!(interval(far, false, true), 10);
+        assert_eq!(interval(0, false, false), 10);
+    }
+
+    #[test]
+    fn rapid_motion_ignores_jitter_and_expires() {
+        let mut s = Sample::default();
+        s.record((-100, 20), false, Duration::ZERO);
+        s.record((-104, 21), false, Duration::from_millis(5));
+        assert!(!s.rapid());
+        s.record((-30, 21), false, Duration::from_millis(48));
+        assert!(s.rapid());
+        s.rapid_until = Some(Instant::now() - Duration::from_millis(1));
+        assert!(!s.rapid());
+    }
 
     fn pointer(inside: bool, primary_down: bool) -> Option<Pointer> {
         Some(Pointer {

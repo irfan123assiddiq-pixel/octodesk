@@ -15,6 +15,8 @@ pub fn run() {
     let builder = builder
         .invoke_handler(tauri::generate_handler![
             greet,
+            overlay::diagnostics::overlay_activity,
+            overlay::overlay_basics,
             overlay::set_overlay_hitbox,
             overlay::move_creature,
             overlay::terrain_interest,

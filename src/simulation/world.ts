@@ -167,9 +167,10 @@ export class DesktopWorld {
     const frames=ordered.map(f=>current.get(f.id!)!);
     const monitors=desktop.monitors?.length ? desktop.monitors : [area];
     const blocked=(b:Rect,parent?:string|null)=>{
-      if (!monitors.some(m=>inside(center(b),m))) return true;
+      const midpoint=center(b);
+      if (!monitors.some(m=>inside(midpoint,m))) return true;
       for (const frame of frames) {
-        if (frame.id===parent) return !inside(center(b),frame.bounds);
+        if (frame.id===parent) return !inside(midpoint,frame.bounds);
         if (overlap(b,frame.bounds)>0) return true;
       }
       return !!parent;
@@ -194,9 +195,12 @@ export class DesktopWorld {
       }
       const shifts=scrollOffsets(boxes,old);
       const pairs:{cost:number;index:number;o:WorldObject}[]=[];
+      const offsets=old.map(translateParent);
       boxes.forEach((box,index)=>{
-        for (const o of old) {
-          const cost=matchCost(o,box,translateParent(o),box.runtime ? shifts.get(box.runtime) : undefined,elapsed);
+        const shift=box.runtime ? shifts.get(box.runtime) : undefined;
+        for (let i=0;i<old.length;i++) {
+          const o=old[i];
+          const cost=matchCost(o,box,offsets[i],shift,elapsed);
           if (Number.isFinite(cost)) pairs.push({cost,index,o});
         }
       });
@@ -207,6 +211,14 @@ export class DesktopWorld {
       }
       boxes.forEach((box,index)=>{
         const before=matches.get(index);
+        // Ignore a single pixel of unheld detector noise. Compare with
+        // the last accepted box, so slow scrolling still accumulates.
+        if (before && !before.attached.length && before.role!=="thumb" &&
+            before.bounds.width===box.bounds.width && before.bounds.height===box.bounds.height &&
+            distance(before.bounds,box.bounds)<=1 && !shifts.get(box.runtime??"")) {
+          const parent=translateParent(before);
+          if (!parent.x && !parent.y) box.bounds=before.bounds;
+        }
         const id=before?.id ?? source+"/"+(++this.serial);
         current.set(id,update(source,box,id,before,now,elapsed,true));
       });
@@ -227,7 +239,7 @@ export class DesktopWorld {
           now-o.lastSeen>tuning.missingGrace*1000 ? "tracking expired" : "";
         if (reason) {this.removed.set(o.id,reason);continue;}
         if (current.size>=frames.length+112) continue;
-        const contour=o.contour?.map(([x,y]):[number,number]=>[x+delta.x,y+delta.y]);
+        const contour=!delta.x && !delta.y ? o.contour : o.contour?.map(([x,y]):[number,number]=>[x+delta.x,y+delta.y]);
         const retained=update(source,{...o,bounds,contour},o.id,o,now,dt,false);
         if (!fresh && o.visible) {
           retained.visible=true;

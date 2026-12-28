@@ -102,6 +102,39 @@ it("sends a moving sprite mask with the same native move, without painting a bus
   expect(invoke).toHaveBeenCalledWith("move_creature",expect.objectContaining({hitbox}));
 });
 
+it("simulates during IPC stalls and publishes only the latest physical position",async()=>{
+  let acknowledge!:(ok:boolean)=>void;
+  vi.mocked(invoke).mockReturnValueOnce(new Promise<boolean>(resolve=>{acknowledge=resolve;}));
+  const walker=falling();
+  const first=walker.step(50);
+  const sent=walker.ai!.position.y;
+  for (const time of [67,84,101]) await walker.step(time);
+  expect(walker.ai!.position.y).toBeGreaterThan(sent);
+  const capped=walker.ai!.position.y;
+  await walker.step(250);
+  expect(walker.ai!.position.y).toBe(capped);
+  expect(invoke).toHaveBeenCalledTimes(1);
+  acknowledge(true);
+  await first;
+  await walker.step(267);
+  expect(invoke).toHaveBeenCalledTimes(2);
+  const last=vi.mocked(invoke).mock.calls[1][1];
+  expect(last).toMatchObject({to:[overlay.x,Math.round(walker.ai!.position.y-overlay.height*36/80)]});
+});
+
+it("retains navigation links for unchanged objects and ignores one-pixel detector noise",()=>{
+  const walker=new NativeRoaming();
+  const snapshot=(y:number,n:number)=>({...desktop,uiSample:n,ui:[
+    {runtime:"stable",bounds:{x:-805,y,width:110,height:26},role:"button"}]});
+  walker.receive(snapshot(-50,1),100);
+  const graph=walker.ai!.graph;
+  walker.receive(snapshot(-50,2),200);
+  walker.receive(snapshot(-49,3),300);
+  expect(walker.ai!.graph).toBe(graph);
+  walker.receive(snapshot(-48,4),400);
+  expect(walker.ai!.graph).not.toBe(graph);
+});
+
 it("holds still on stale geometry or a held button and waits after a manual drag", async () => {
   const walker = falling();
   await walker.step(600);
@@ -182,4 +215,52 @@ it("projects signed UIA line and scrollbar geometry and retires it on stale inpu
   expect(walker.surfaces.some(t=>t.windowId.startsWith("uia/"))).toBe(false);
   walker.receive(scan,550);
   expect(walker.surfaces.some(t=>t.windowId.startsWith("uia/"))).toBe(true);
+});
+
+it("coalesces small distant moves using the same animated logical origin as the mask",async()=>{
+  const walker=falling();
+  const ai=walker.ai!;
+  vi.spyOn(ai,"advance").mockImplementation(()=>{ai.position.x+=2;return true;});
+  await walker.step(100);
+  expect(await walker.step(117)).toBeUndefined();
+  expect(invoke).toHaveBeenCalledTimes(1);
+  expect(walker.offset).toEqual({x:1,y:0});
+  await walker.step(134);
+  expect(walker.offset).toEqual({x:0,y:0});
+  expect(invoke).toHaveBeenLastCalledWith("move_creature",{
+    from:[overlay.x+2,overlay.y],to:[overlay.x+6,overlay.y],
+  });
+  walker.receive({...desktop, overlay:walker.box!,cursor:{...ai.position}},135);
+  await walker.step(151);
+  expect(invoke).toHaveBeenCalledTimes(3);
+});
+
+it("keeps simulating in the fixed overlay and rebases before resuming movement",async()=>{
+  const walker=falling();
+  const start=walker.ai!.position.y;
+  walker.configure({noMove:true});
+  for(const t of [50,100,150]) await walker.step(t);
+  expect(walker.ai!.position.y).toBeGreaterThan(start);
+  expect(walker.box).toEqual(overlay);
+  walker.configure({});
+  await walker.step(180);
+  expect(invoke).not.toHaveBeenCalled();
+  walker.receive(desktop,200);
+  expect(walker.ai!.position.y).toBe(start);
+  expect(walker.needsResync).toBe(false);
+});
+
+it("ignores old cursor state when tracking stops and keeps roaming without scanner ticks",async()=>{
+  const walker=falling();
+  walker.configure({noCursor:true});
+  walker.receive({...desktop,primaryDown:true,cursor:{x:0,y:0}},1);
+  await walker.step(100);
+  expect(invoke).toHaveBeenCalledTimes(1);
+  walker.configure({noScan:true});
+  walker.receive(desktop,101);
+  walker.ai!.place(walker.ai!.position,0);
+  await walker.step(760);
+  expect(invoke).toHaveBeenCalledTimes(2);
+  walker.configure({});
+  expect(walker.needsResync).toBe(true);
 });

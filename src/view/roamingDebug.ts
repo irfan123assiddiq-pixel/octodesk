@@ -1,3 +1,4 @@
+import type { DesktopGeometry } from "../desktopGeometry";
 import type { Roamer } from "../simulation/roaming";
 import type { Point } from "../simulation/geometry";
 import type { OctopusPose } from "../simulation/octopus";
@@ -16,6 +17,7 @@ export function anchors(pose: OctopusPose): Point[] {
 export function debugScene(ai: Roamer, grips: Point[], terrain?: string, rates?:{scan:number;ui:number;capture:number}) {
   const objects = new Map(ai.graph.tracks.flatMap(t=>t.object ? [[t.object.id,t.object] as const] : []));
   return {
+    performance:undefined as string|undefined, native:undefined as DesktopGeometry["timings"],
     physics:ai.physicalState, release:ai.physics.lastRelease, rates,
     objects:[...objects.values()].map(({id,source,bounds,role,contour,confidence,velocity,visible})=>
       ({id,source,bounds,role,contour,confidence,velocity,visible})),

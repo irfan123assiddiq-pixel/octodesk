@@ -8,6 +8,24 @@ fn rect(image: &mut [u8], x: usize, y: usize, w: usize, h: usize, value: u8) {
     }
 }
 
+#[test]
+fn cache_waits_for_stability_and_invalidates_on_motion_or_change() {
+    let mut a = Analyzer::default();
+    let mut image = vec![0; SIZE * PITCH];
+    strokes(&mut image, 96, 240);
+    for _ in 0..2 {
+        a.analyze((0, 0), &image, PITCH);
+        assert!(a.unchanged((0, 0)).is_none());
+    }
+    let t = a.analyze((0, 0), &image, PITCH);
+    assert!(!t.footholds.is_empty());
+    assert!(a.unchanged((0, 0)).is_some());
+    assert!(a.unchanged((8, 0)).is_none());
+    image.fill(0);
+    assert!(a.analyze((0, 0), &image, PITCH).footholds.is_empty());
+    assert!(a.unchanged((0, 0)).is_none());
+}
+
 fn stable(image: &[u8]) -> Terrain {
     let mut a = Analyzer::default();
     for _ in 0..2 {

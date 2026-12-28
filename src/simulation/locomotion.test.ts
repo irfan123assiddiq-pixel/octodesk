@@ -181,9 +181,12 @@ it("fits every animated pixel including tip outlines inside native padding",()=>
     for(let i=0;i<90;i++){
       ai.advance(1/30);
       const padded=pixels(ai.pet.pose,OVERLAY_GRID+12);
-      const actual=pixels(ai.pet.pose,OVERLAY_GRID);
-      if (padded.filter(Boolean).length !== actual.filter(Boolean).length) {
-        throw new Error("Cropped at display scale " + scale);
+      const count=padded.filter(Boolean).length;
+      for (const offset of [{x:0,y:0},{x:-2,y:-2},{x:2,y:2}]) {
+        const actual=pixels(ai.pet.pose,OVERLAY_GRID,undefined,offset);
+        if (count !== actual.filter(Boolean).length) {
+          throw new Error("Cropped at display scale " + scale);
+        }
       }
     }
   }

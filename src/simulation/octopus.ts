@@ -49,19 +49,26 @@ class Arm {
   readonly stroke: Stroke;
   private curl = 0;
   private supported = false;
+  private readonly root = {x:0,y:0};
+  private readonly angles: number[];
   constructor(private shape: typeof shapes[number], private sign: number, private phase: number, private index: number) {
     this.stroke = new Stroke(index);
+    this.angles=Array.from({length:LINKS},(_,i)=>{
+      const index=(i+.5)/LINKS*(shape.angles.length-1);
+      const k=Math.floor(index);
+      return (shape.angles[k]+(shape.angles[k+1]-shape.angles[k])*(index-k))*Math.PI/180;
+    });
   }
 
   step(body: Circle, time: number, surfaces: readonly Surface[], maxStretch: number,
     animation: Animation, intent?: Intent, recruit = false) {
     const { radius } = body;
-    const { x, y, length, angles } = this.shape;
+    const { x, y, length } = this.shape;
     const rotation = animation.rotation * Math.PI / 2;
-    const root = {
-      x: body.x + radius * (this.sign * x * Math.cos(rotation) - y * Math.sin(rotation)),
-      y: body.y + radius * (this.sign * x * Math.sin(rotation) + y * Math.cos(rotation)),
-    };
+    const root=this.root;
+    const c=Math.cos(rotation), s=Math.sin(rotation);
+    root.x=body.x+radius*(this.sign*x*c-y*s);
+    root.y=body.y+radius*(this.sign*x*s+y*c);
     const airborne = animation.motion === "jump" || animation.motion === "fall";
     if (airborne) this.grip = undefined;
     const contraction = intent ? Math.min(.19,Math.hypot(this.stroke.force.x,this.stroke.force.y)/(180*radius)) : 0;
@@ -107,14 +114,11 @@ class Arm {
     let py = root.y;
     for (let i = 1; i <= LINKS; i++) {
       const u = (i - .5) / LINKS;
-      const index = u * (angles.length - 1);
-      const k = Math.floor(index);
-      const angle = angles[k] + (angles[k + 1] - angles[k]) * (index - k);
       const wave = Math.sin(time * (1.48 + this.phase*.12) - u * 4 + this.phase) * (.05 + .14 * u)
         + .29 * drift * u + (this.curl*2.3 + searching + .33*flutter) * u*u;
       const drag = (dragY * .73 - this.sign * dragX) * (.22 + .77 * u) * (trailing ? 2.1 : 1);
-      const desired = angle * Math.PI / 180 + wave + drag - this.sign * rotation
-        + stride * bend(animation.motion, this.phase, this.sign, u, time + drift*.18);
+      const desired = this.angles[i-1] + wave + drag - this.sign * rotation
+        + (stride ? bend(animation.motion, this.phase, this.sign, u, time + drift*.18) : 0);
       const joint = this.joints[i];
       const previous = Math.atan2(this.sign * (joint.x - oldX), joint.y - oldY);
       oldX = joint.x;

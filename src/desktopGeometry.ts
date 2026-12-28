@@ -30,6 +30,7 @@ export interface DetectedBox {
 }
 
 export interface DesktopGeometry {
+  timings?: {scan:number; ui:number; capture:number; move:number};
   monitors?: Rect[];
   automation?: boolean;
   ui?: DetectedBox[];
@@ -38,6 +39,7 @@ export interface DesktopGeometry {
   taskbarSide?: Track["side"] | null;
   cursor?: Point | null;
   primaryDown?: boolean;
+  rapid?: boolean;
   smartTerrain?: boolean;
   overlay: Rect | null;
   terrain: {

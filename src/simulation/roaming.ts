@@ -399,8 +399,8 @@ export class Roamer {
     if (this.graph.displays.length===1 && home.track.kind!=="free" && destination.track.kind!=="free") {
       const scenic = goal.category==="edge" && this.graph.seekWindows &&
         this.exploration.weights.free===0;
-      const local = this.graph.routes(home,scenic ? Infinity : Math.min(32*r,distanceToGoal*1.6+6*r));
-      route = local.find(candidate=>candidate.destination === destination)?.path();
+      const budget=scenic ? Infinity : Math.min(32*r,distanceToGoal*1.6+6*r);
+      route = this.graph.routes(home,budget,destination)[0]?.path();
     }
     // Approach one end and pull along the final ledge, even when the
     // previous destination was in open space.

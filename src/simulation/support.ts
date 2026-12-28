@@ -1,5 +1,5 @@
 import { clamp, type Point } from "./geometry";
-import { gripPoint, type Grip } from "./grip";
+import { anchorOn, type Grip } from "./grip";
 import { distance, gravity, horizontal, type Track } from "./navigation";
 import type { Octopus } from "./octopus";
 import { tuning } from "./tuning";
@@ -103,8 +103,12 @@ export class Support {
     const before=this.holds.length;
     const r=pet.pose.body.radius;
     for (const h of [...this.holds]) {
-      const track=tracks.find(t=>t.windowId===h.grip.windowId && t.side===h.grip.side && gripPoint([t],h.grip));
-      const anchor=track && gripPoint([track],h.grip);
+      let track:Track | undefined;
+      let anchor:Point | undefined;
+      for (const surface of tracks) {
+        anchor=anchorOn(surface,h.grip);
+        if (anchor) {track=surface;break;}
+      }
       if (!track || !anchor) {
         this.detach(h,removed?.get(h.track.object?.id??h.grip.windowId) ?? "hidden or removed");
         continue;

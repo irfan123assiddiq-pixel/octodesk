@@ -38,33 +38,41 @@ const mantle = [
   ".......1111........",
 ];
 
-export function pixels(pose: OctopusPose, side = GRID): Uint8Array {
-  const out = new Uint8Array(side * side);
+// One synchronous raster at a time. Public pixels() still returns an
+// independent image unless the caller supplies a reusable destination.
+const layer = new Uint8Array(40*40);
+const path = Array.from({length:64},()=>({x:0,y:0,r:0}));
+const rows = mantle.map(row=>Uint8Array.from(row, c=>c==="." ? 0 : Number(c)));
+
+export function pixels(pose: OctopusPose, side = GRID, out = new Uint8Array(side*side), offset?: {x:number;y:number}): Uint8Array {
+  out.fill(0);
+  layer.fill(0);
   const { body, animation: { motion, beat, rotation } } = pose;
-  const cx = side / 2;
-  const cy = cx - 4;
+  const cx = side / 2 + (offset?.x ?? 0);
+  const cy = side / 2 - 4 + (offset?.y ?? 0);
   function dot(x: number, y: number, color: number) {
     if (x >= 0 && x < side && y >= 0 && y < side) out[y * side + x] = color;
   }
   // Stamp overlapping, stepped cross sections along all fifteen links.
   for (const arm of pose.arms) {
     const { joints } = arm;
-    const path = [];
+    let count = 0;
     for (let i = 1; i < joints.length; i++) {
       const a = joints[i - 1], b = joints[i];
       const scale = UNIT / body.radius;
       const steps = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) * scale));
       for (let j = 1; j <= steps; j++) {
         const t = j / steps;
-        path.push({
-          x: cx + Math.round((a.x - body.x + (b.x - a.x) * t) * scale),
-          y: cy + Math.round((a.y - body.y + (b.y - a.y) * t) * scale),
-          r: i < 6 ? 2 : i < 12 ? 1 : 0,
-        });
+        const p = path[count] ??= {x:0,y:0,r:0};
+        count++;
+        p.x = cx + Math.round((a.x - body.x + (b.x - a.x) * t) * scale);
+        p.y = cy + Math.round((a.y - body.y + (b.y - a.y) * t) * scale);
+        p.r = i < 6 ? 2 : i < 12 ? 1 : 0;
       }
     }
-    for (const border of [1, 0]) {
-      for (const { x, y, r } of path) {
+    for (let border=1; border>=0; border--) {
+      for (let i=0;i<count;i++) {
+        const {x,y,r}=path[i];
         const size = r + border;
         for (let dy = -size; dy <= size; dy++) {
           for (let dx = -size; dx <= size; dx++) {
@@ -74,10 +82,10 @@ export function pixels(pose: OctopusPose, side = GRID): Uint8Array {
         }
       }
     }
-    for (let i = 6; i < path.length - 2; i += 4) {
+    for (let i = 6; i < count - 2; i += 4) {
       dot(path[i].x, path[i].y, 7);
     }
-    const end = path[path.length - 1];
+    const end = path[count - 1];
     if (arm.grip || arm.stroke.anchor) dot(end.x, end.y, 12);
   }
 
@@ -91,7 +99,7 @@ export function pixels(pose: OctopusPose, side = GRID): Uint8Array {
   const facing = motion === "walk left" ? -1 : motion === "walk right" ? 1 : 0;
   const lean = Math.round(pose.tilt * 9 + facing*.45);
   const bob = alarm ? -(phase % 2) : Math.round(pose.compression);
-  const layer = new Uint8Array(40*40);
+
   function mark(x: number, y: number, color: number) {
     x += Math.round(lean * (8 - y) / 16);
     y += bob;
@@ -99,11 +107,11 @@ export function pixels(pose: OctopusPose, side = GRID): Uint8Array {
   }
   const height = mantle.length + stretch - Math.round(pose.compression*2);
   for (let y = 0; y < height; y++) {
-    const row = mantle[Math.floor(y * mantle.length / height)];
+    const row = rows[Math.floor(y * mantle.length / height)];
     const width = row.length + 2*Math.round(pose.compression * Math.sin(Math.PI*y/height));
     for (let x = 0; x < width; x++) {
       const pixel = row[Math.floor((x+.5)*row.length/width)];
-      if (pixel !== ".") mark(x - (width-1)/2, y - height + 9, Number(pixel));
+      if (pixel) mark(x - (width-1)/2, y - height + 9, pixel);
     }
   }
   const closed = asleep || (motion === "blink" ? phase < 3 : pose.openness < .46)
@@ -143,29 +151,42 @@ export function pixels(pose: OctopusPose, side = GRID): Uint8Array {
 
 let buffer: HTMLCanvasElement | undefined;
 let frame: ImageData | undefined;
-const rgb = palette.map(color => parseInt(color.slice(1), 16) || 0);
-export function drawOctopus(ctx: CanvasRenderingContext2D, pose: OctopusPose, side = GRID) {
-  const data = pixels(pose, side);
+let packed: Uint32Array;
+let indices = new Uint8Array(0);
+const colors = new Uint32Array(palette.length);
+const bytes = new Uint8Array(colors.buffer);
+for (let i=1;i<palette.length;i++) {
+  const rgb = parseInt(palette[i].slice(1),16);
+  bytes.set([rgb>>16,(rgb>>8)&255,rgb&255,255],4*i);
+}
+
+export function drawOctopus(ctx: CanvasRenderingContext2D, pose: OctopusPose, side = GRID, force=true, onUpload?:()=>void, offset?: {x:number;y:number}) {
   buffer ??= document.createElement("canvas");
-  if (buffer.width !== side) buffer.width = buffer.height = side;
   const low = buffer.getContext("2d")!;
-  // One reusable sprite buffer and one upload per pose. The same indexed
-  // grid is used for native hit testing, including transparent arm gaps.
-  if (frame?.width !== side) frame = low.createImageData(side,side);
-  const rgba = frame.data;
-  for (let i = 0; i < data.length; i++) {
-    const color = rgb[data[i]];
-    rgba[i*4] = color >> 16;
-    rgba[i*4+1] = (color >> 8) & 255;
-    rgba[i*4+2] = color & 255;
-    rgba[i*4+3] = data[i] ? 255 : 0;
+  if (frame?.width !== side) {
+    buffer.width = buffer.height = side;
+    frame = low.createImageData(side,side);
+    packed = new Uint32Array(frame.data.buffer);
+    indices = new Uint8Array(side*side);
+    force=true;
   }
+  const data = pixels(pose, side, indices, offset);
+  let changed=force;
+  for (let i = 0; i < data.length; i++) {
+    const color = colors[data[i]];
+    if (packed[i]!==color) {
+      changed=true;
+      packed[i]=color;
+    }
+  }
+  if (!changed) return data;
   low.putImageData(frame,0,0);
   ctx.save();
   ctx.resetTransform();
   ctx.imageSmoothingEnabled = false;
   ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
   ctx.drawImage(buffer, 0, 0, ctx.canvas.width, ctx.canvas.height);
+  onUpload?.();
   ctx.restore();
   return data;
 }

@@ -33,6 +33,20 @@ export function terrainKey(tracks: Track[]) {
   return tracks.map(trackKey).join("|");
 }
 
+// Compare physical spans directly. Confidence and velocity are refreshed
+// separately by the tracker and do not invalidate route geometry.
+export function sameTerrain(graph:Navigation, tracks:Track[], displays:Rect[]) {
+  return displays.length===graph.displays.length && displays.every((s,i)=>{
+    const old=graph.displays[i];
+    return s.x===old.x && s.y===old.y && s.width===old.width && s.height===old.height;
+  }) && tracks.length===graph.tracks.length && tracks.every((t,i)=>{
+    const p=graph.tracks[i];
+    return p.windowId===t.windowId && p.side===t.side && p.kind===t.kind &&
+      t.start.x===p.start.x && t.start.y===p.start.y && t.end.x===p.end.x && t.end.y===p.end.y &&
+      t.origin.x===p.origin.x && t.origin.y===p.origin.y;
+  });
+}
+
 export function contactOffset(s: Track, radius: number) {
   const d = radius * 1.86;
   return {
@@ -66,6 +80,9 @@ export interface Route { destination: Stop; cost: number; path: () => Waypoint[]
 export class Navigation {
   readonly nodes: Stop[] = [];
   private readonly links: Edge[][] = [];
+  private readonly buckets = new Map<string, number[]>();
+  private readonly nodeKeys: string[] = [];
+  private readonly byKey = new Map<string,Track>();
   private readonly drops: [number, number][] = [];
   readonly ceiling: number;
   readonly keys = new Set<string>();
@@ -75,7 +92,9 @@ export class Navigation {
     this.ceiling = area.y + radius * 1.7;
     // Sample only usable spans. Short footholds get a single midpoint.
     for (const track of tracks) {
-      this.keys.add(trackKey(track));
+      const key = trackKey(track);
+      this.keys.add(key);
+      this.byKey.set(key,track);
       const d = contactOffset(track, radius);
       const xAxis = horizontal(track);
       const axis = xAxis ? "x" : "y";
@@ -110,31 +129,38 @@ export class Navigation {
 
   // Most scanner updates happen in the middle of a stride. Only construct
   // the surface graph when a decision actually needs surface connections.
-  private buildLinks() {
-    const radius = this.radius;
-    // Sparse neighborhood search keeps distant windows out of the jump tests.
-    const buckets = new Map<string, number[]>();
-    const cell = radius * 10;
-    this.nodes.forEach((node, i) => {
-      this.links.push([]);
-      const x = Math.floor(node.x / cell), y = Math.floor(node.y / cell);
-      for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
-        for (const j of buckets.get([x + dx, y + dy].join()) ?? []) {
-          this.connect(i, j);
-          this.connect(j, i);
-        }
-      }
-      const key = [x, y].join();
-      if (!buckets.has(key)) buckets.set(key, []);
-      buckets.get(key)!.push(i);
+  private buildIndex() {
+    const cell=this.radius*10;
+    this.nodes.forEach((n,i)=>{
+      this.nodeKeys.push(trackKey(n.track));
+      const key=Math.floor(n.x/cell)+","+Math.floor(n.y/cell);
+      const bucket=this.buckets.get(key);
+      if (bucket) bucket.push(i);
+      else this.buckets.set(key,[i]);
     });
-    for (const [from, index] of this.drops) {
-      this.links[from].push({index, cost: (this.nodes[index].y - this.nodes[from].y) * .4 + radius*2, via:"drop"});
+  }
+
+  // Only expand nodes actually reached within the current route budget.
+  // Cache their adjacency for subsequent decisions on the same layout.
+  private neighbors(i:number) {
+    if (this.links[i]) return this.links[i];
+    this.links[i]=[];
+    const cell=this.radius*10;
+    const p=this.nodes[i], x=Math.floor(p.x/cell), y=Math.floor(p.y/cell);
+    for (let dx=-1;dx<=1;dx++) for (let dy=-1;dy<=1;dy++) {
+      const bucket=this.buckets.get((x+dx)+","+(y+dy));
+      if (bucket) for (const j of bucket) if (i!==j) this.connect(i,j);
     }
+    for (const [from,index] of this.drops) if (from===i) {
+      this.links[i].push({index,cost:(this.nodes[index].y-p.y)*.4+this.radius*2,via:"drop"});
+    }
+    return this.links[i];
   }
 
   private connect(i: number, j: number) {
     const a = this.nodes[i], b = this.nodes[j];
+    const dx=Math.abs(a.x-b.x), dy=b.y-a.y;
+    if (dx>10*this.radius || dy < -6.4*this.radius || dy>9*this.radius) return;
     const length = distance(a, b);
     if (a.track === b.track) {
       if (length <= this.radius * 6.4) this.links[i].push({ index: j, cost: length, via: "along" });
@@ -146,28 +172,29 @@ export class Navigation {
   }
 
   // Dijkstra from an arbitrary landing point, including between two samples.
-  routes(start: Stop, budget = Infinity): Route[] {
-    if (!this.links.length) this.buildLinks();
+  routes(start: Stop, budget = Infinity, goal?:Stop): Route[] {
+    if (!this.nodeKeys.length) this.buildIndex();
     const home = trackKey(start.track);
-    const costs = this.nodes.map(n => trackKey(n.track) === home
+    const costs = this.nodes.map((n,i) => this.nodeKeys[i] === home
       && distance(n, start) < 6.5 * this.radius ? distance(n, start) : Infinity);
     const parents = new Int32Array(costs.length).fill(-1);
     const via: Link[] = new Array(costs.length).fill("along");
-    const visited = new Set<number>();
+    const visited = new Uint8Array(costs.length);
     const routes: Route[] = [];
     while (true) {
       let i = -1;
       for (let j = 0; j < costs.length; j++) {
-        if (!visited.has(j) && costs[j] < (i < 0 ? Infinity : costs[i])) i = j;
+        if (!visited[j] && costs[j] < (i < 0 ? Infinity : costs[i])) i = j;
       }
       if (i < 0 || costs[i] > budget) break;
-      visited.add(i);
-      routes.push({ destination: this.nodes[i], cost: costs[i], path: () => {
+      visited[i]=1;
+      if (!goal || this.nodes[i]===goal) routes.push({ destination: this.nodes[i], cost: costs[i], path: () => {
         const steps: Waypoint[] = [];
         for (let j = i; j >= 0; j = parents[j]) steps.push({ ...this.nodes[j], via: via[j] });
         return steps.reverse();
       } });
-      for (const edge of this.links[i]) {
+      if (this.nodes[i]===goal) break;
+      for (const edge of this.neighbors(i)) {
         const cost = costs[i] + edge.cost;
         if (cost >= costs[edge.index]) continue;
         costs[edge.index] = cost;
@@ -204,8 +231,9 @@ export class Navigation {
       stop.x>=b.x && stop.x<=b.x+b.width);
     if (old.kind === "free") return this.displays.some(b => stop.x >= b.x && stop.x <= b.x+b.width &&
       stop.y >= b.y && stop.y <= b.y+b.height);
-    if (this.keys.has(trackKey(old))) {
-      if (old.object) stop.track = this.tracks.find(t=>t.windowId===old.windowId && trackKey(t)===trackKey(old))!;
+    const match=this.byKey.get(trackKey(old));
+    if (match) {
+      if (old.object) stop.track=match;
       return true;
     }
     if (old.object || ["window","title","text","chat","ui","scrollbar"].includes(old.kind)) {

@@ -17,6 +17,7 @@ pub(super) struct Patch {
     context: ID3D11DeviceContext,
     staging: ID3D11Texture2D,
     cached: Option<Origin>,
+    pending: bool,
 }
 
 fn fits(r: RECT, (x, y): Origin) -> bool {
@@ -81,11 +82,16 @@ impl Patch {
                         context: context.ok_or(Error::from_hresult(E_FAIL))?,
                         staging: staging.ok_or(Error::from_hresult(E_FAIL))?,
                         cached: None,
+                        pending: false,
                     });
                 }
             }
         }
         Err(Error::from_hresult(E_FAIL))
+    }
+
+    pub fn pending(&self) -> bool {
+        self.pending
     }
 
     pub fn read(&mut self, origin: Origin, analyzer: &mut Analyzer) -> Result<Option<Terrain>> {
@@ -107,41 +113,73 @@ impl Patch {
         unsafe {
             let mut resource = None;
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-            match self.output.AcquireNextFrame(8, &mut info, &mut resource) {
-                Ok(()) => {
-                    if let Some(source) = resource.and_then(|r| r.cast::<ID3D11Texture2D>().ok())
-                        && !info.ProtectedContentMaskedOut.as_bool()
-                    {
-                        self.context.CopySubresourceRegion(
-                            &self.staging,
-                            0,
-                            0,
-                            0,
-                            0,
-                            &source,
-                            0,
-                            Some(&region),
-                        );
-                        self.cached = Some(origin);
-                    } else {
-                        self.cached = None;
+            if !self.pending || self.cached != Some(origin) {
+                self.pending = false;
+                match self.output.AcquireNextFrame(0, &mut info, &mut resource) {
+                    Ok(()) => {
+                        if info.LastPresentTime == 0
+                            && self.cached == Some(origin)
+                            && !info.ProtectedContentMaskedOut.as_bool()
+                            && let Some(terrain) = analyzer.unchanged(origin)
+                        {
+                            self.output.ReleaseFrame()?;
+                            return Ok(Some(terrain));
+                        }
+                        if let Some(source) =
+                            resource.and_then(|r| r.cast::<ID3D11Texture2D>().ok())
+                            && !info.ProtectedContentMaskedOut.as_bool()
+                        {
+                            self.context.CopySubresourceRegion(
+                                &self.staging,
+                                0,
+                                0,
+                                0,
+                                0,
+                                &source,
+                                0,
+                                Some(&region),
+                            );
+                            self.cached = Some(origin);
+                        } else {
+                            self.cached = None;
+                        }
+                        self.output.ReleaseFrame()?;
                     }
-                    self.output.ReleaseFrame()?;
-                }
-                // A static desktop produces no new frames.
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                    if self.cached.is_some() && self.cached != Some(origin) {
-                        return Ok(None);
+                    // A static desktop produces no new frames.
+                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                        if self.cached != Some(origin) {
+                            return Ok(None);
+                        }
+                        if let Some(terrain) = analyzer.unchanged(origin) {
+                            return Ok(Some(terrain));
+                        }
                     }
+                    Err(e) => return Err(e),
                 }
-                Err(e) => return Err(e),
             }
             if self.cached != Some(origin) {
                 return Err(Error::from_hresult(E_FAIL));
             }
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context
-                .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+            // Never stall the window scanner waiting on the GPU. Retry the
+            // same staged region on its next tick unless the crop changed.
+            match self.context.Map(
+                &self.staging,
+                0,
+                D3D11_MAP_READ,
+                D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                Some(&mut map),
+            ) {
+                Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => {
+                    if !self.pending {
+                        self.context.Flush();
+                    }
+                    self.pending = true;
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+                Ok(()) => self.pending = false,
+            }
             let pitch = map.RowPitch as usize;
             let bytes =
                 std::slice::from_raw_parts(map.pData.cast::<u8>(), pitch * (SIZE - 1) + 4 * SIZE);

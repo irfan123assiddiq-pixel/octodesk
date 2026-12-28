@@ -14,7 +14,7 @@ use windows_sys::Win32::{
 };
 
 const SIZE: usize = 256;
-const PERIOD: Duration = Duration::from_millis(125);
+use super::scanner::Preset;
 type Origin = (i32, i32);
 
 #[derive(Clone, Serialize)]
@@ -71,6 +71,7 @@ fn crop(monitor: RECT, overlay: RECT, old: Option<Origin>) -> Option<Origin> {
 }
 
 pub struct Local {
+    pub(super) last_ms: f64,
     hwnd: HWND,
     excluded: bool,
     capture: Option<capture::Patch>,
@@ -80,6 +81,8 @@ pub struct Local {
     survey_at: Instant,
     phase: u32,
     sequence: u32,
+    pending: Option<(Origin, bool, Instant)>,
+    missed: bool,
     next: Instant,
     result: Option<Terrain>,
 }
@@ -87,6 +90,7 @@ pub struct Local {
 impl Local {
     pub fn new(handle: isize) -> Self {
         Self {
+            last_ms: 0.,
             hwnd: handle as HWND,
             excluded: false,
             capture: None,
@@ -96,6 +100,8 @@ impl Local {
             survey_at: Instant::now() + Duration::from_secs(1),
             phase: 0,
             sequence: 0,
+            pending: None,
+            missed: false,
             next: Instant::now(),
             result: None,
         }
@@ -117,6 +123,8 @@ impl Local {
 
     fn unavailable(&mut self) -> Option<Terrain> {
         self.capture = None;
+        self.pending = None;
+        self.missed = false;
         self.analyzer = Analyzer::default();
         self.survey = Analyzer::default();
         self.result = None;
@@ -126,17 +134,39 @@ impl Local {
         None
     }
 
-    pub fn sample(&mut self, interest: Option<[i32; 2]>) -> Option<Terrain> {
+    pub fn sample(
+        &mut self,
+        interest: Option<[i32; 2]>,
+        preset: Preset,
+        idle: bool,
+    ) -> Option<Terrain> {
         let now = Instant::now();
-        if now < self.next {
+        if self.pending.is_none() && now < self.next {
             return self.result.clone();
         }
-        self.next = now
-            + if interest.is_some() {
-                Duration::from_millis(59)
-            } else {
-                PERIOD
-            };
+        let active = interest.is_some();
+        let interval = match (preset, idle, active) {
+            (_, _, true) => 115,
+            (_, true, _) => 300,
+            (Preset::Eco, _, _) => 190,
+            (Preset::Balanced, _, _) => 150,
+            (Preset::Quality, _, _) => 120,
+        };
+        if self.pending.is_none() {
+            self.next = now + Duration::from_millis(interval);
+        }
+        let result = self.read(interest, !idle, preset);
+        self.last_ms = now.elapsed().as_secs_f64() * 1000.;
+        result
+    }
+
+    fn read(
+        &mut self,
+        interest: Option<[i32; 2]>,
+        survey: bool,
+        preset: Preset,
+    ) -> Option<Terrain> {
+        let now = Instant::now();
         let mut rect = RECT::default();
         // SAFETY: query only our own window geometry and visibility.
         if unsafe { IsWindowVisible(self.hwnd) == 0 || GetWindowRect(self.hwnd, &mut rect) == 0 } {
@@ -152,9 +182,20 @@ impl Local {
             *a >= screen.left && *a < screen.right && *b >= screen.top && *b < screen.bottom
         });
         let distant = target.filter(|[a, b]| x.abs_diff(*a) > 96 || y.abs_diff(*b) > 96);
-        let explore = now >= self.survey_at && self.result.is_some();
+        // Keep sampling a nearby held object. A distant destination still
+        // gets its occasional survey crop before the body reaches it.
+        let explore = self.pending.is_none()
+            && survey
+            && (target.is_none() || distant.is_some())
+            && now >= self.survey_at
+            && self.result.is_some();
         let [cx, cy] = if explore {
-            self.survey_at = now + Duration::from_millis(850);
+            self.survey_at = now
+                + Duration::from_millis(match preset {
+                    Preset::Eco => 2200,
+                    Preset::Balanced => 1250,
+                    Preset::Quality => 850,
+                });
             self.phase = self.phase.wrapping_add(1);
             let k = (self.phase % 35) as i32;
             distant.unwrap_or([
@@ -174,9 +215,16 @@ impl Local {
         let Some(origin) = crop(screen, roi, if explore { None } else { self.origin }) else {
             return self.unavailable();
         };
+        // A deferred GPU read keeps its original crop and destination
+        // analyzer even if Inky moved between scanner ticks.
+        let (origin, explore, started) = self.pending.take().unwrap_or((origin, explore, now));
+        if started.elapsed() >= Duration::from_millis(400) {
+            return self.unavailable();
+        }
         if !self.verify_exclusion() {
             return self.unavailable();
         }
+        super::diagnostics::count(&super::diagnostics::CAPTURES);
         if self.capture.is_none() {
             self.capture = capture::Patch::open(origin).ok();
         }
@@ -190,6 +238,7 @@ impl Local {
         };
         match patch.read(origin, analyzer) {
             Ok(Some(mut result)) => {
+                self.missed = false;
                 self.sequence = self.sequence.wrapping_add(1);
                 result.sample = Some(self.sequence);
                 if explore && let Some(cached) = &mut self.result {
@@ -201,14 +250,21 @@ impl Local {
                 self.origin = Some(origin);
                 self.result = Some(result);
             }
+            Ok(None) if patch.pending() => {
+                self.pending = Some((origin, explore, started));
+            }
             Ok(None) => {
                 if explore {
                     return self.result.clone();
                 }
                 // DXGI reported an unchanged desktop after the crop moved.
-                // Reopen for a fresh frame on the next tick. Allow only one
+                // Reopen after two misses. Allow only one
                 // missed sample and only for a still-overlapping region.
-                self.capture = None;
+                if self.missed {
+                    self.capture = None;
+                    self.result = None;
+                }
+                self.missed = !self.missed;
                 if !self
                     .origin
                     .is_some_and(|(x, y)| x.abs_diff(origin.0) <= 64 && y.abs_diff(origin.1) <= 64)
@@ -355,5 +411,15 @@ mod tests {
             std::hint::black_box(a.analyze((0, 0), std::hint::black_box(&image), PITCH));
         }
         println!("mean per synthetic patch: {:?}", start.elapsed() / 500);
+        let mut moving = image;
+        let start = Instant::now();
+        for i in 0..500 {
+            moving[0] = i as u8;
+            std::hint::black_box(a.analyze((0, 0), std::hint::black_box(&moving), PITCH));
+        }
+        println!(
+            "mean per changed synthetic patch: {:?}",
+            start.elapsed() / 500
+        );
     }
 }

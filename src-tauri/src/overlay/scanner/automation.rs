@@ -1,7 +1,8 @@
 //! Best effort, geometry-only UIA probes. No name, value or text properties.
-use super::{Bounds, Snapshot};
+use super::{Bounds, Preset, Snapshot, input, stats};
 use serde::Serialize;
 use std::{
+    sync::Arc,
     sync::atomic::{AtomicBool, Ordering},
     sync::mpsc::{self, Receiver, SyncSender},
     thread,
@@ -49,12 +50,11 @@ fn subscribe(client: &IUIAutomation) {
                 UIA_MenuOpenedEventId,
                 UIA_Window_WindowOpenedEventId,
                 UIA_Window_WindowClosedEventId,
-                UIA_Text_TextChangedEventId,
             ] {
                 let _ = client.AddAutomationEventHandler(
                     event,
                     &root,
-                    TreeScope_Subtree,
+                    TreeScope_Children,
                     None,
                     &handler,
                 );
@@ -89,7 +89,7 @@ fn role(kind: UIA_CONTROLTYPE_ID) -> &'static str {
 
 const LIMIT: usize = 36;
 const TTL: Duration = Duration::from_millis(900);
-const BUDGET: Duration = Duration::from_millis(275);
+const TRANSLATION_TTL: Duration = Duration::from_millis(275);
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize)]
 pub(super) struct Surface {
@@ -117,7 +117,38 @@ fn intersection(a: Bounds, b: Bounds) -> Option<Bounds> {
     })
 }
 
+// Avoid probing hovered controls. Only a planted grip following an active
+// drag may cross the exclusion area. Recheck on the COM thread before each hit.
+fn allowed(p: POINT, pointer: input::Sample, tracking: bool) -> bool {
+    if pointer.rapid() && !tracking {
+        return false;
+    }
+    (tracking && pointer.down)
+        || !pointer
+            .position
+            .is_some_and(|(x, y)| p.x.abs_diff(x) < 112 && p.y.abs_diff(y) < 64)
+}
+
+// A long line or toolbar can contain the pointer even when the probe point
+// lies outside the cursor halo. Only use geometry from the current layout.
+fn hovered_control(p: POINT, pointer: input::Sample, cached: &[Surface]) -> bool {
+    pointer.position.is_some_and(|(x, y)| {
+        cached
+            .iter()
+            .any(|item| contains(item.bounds, p) && contains(item.bounds, POINT { x, y }))
+    })
+}
+
+fn discovery_interval(preset: Preset) -> Duration {
+    // Checking a planted grip can run faster than surveying its neighbours.
+    // Keep the survey within the world's short missing-observation grace.
+    Duration::from_millis(if preset == Preset::Quality { 180 } else { 240 })
+}
+
 struct Request {
+    cancelled: Arc<AtomicBool>,
+    tracking: bool,
+    budget: Duration,
     time: Instant,
     frames: Vec<Bounds>,
     owners: Vec<String>,
@@ -126,6 +157,10 @@ struct Request {
 }
 
 impl Request {
+    fn expired(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire) || self.time.elapsed() >= self.budget
+    }
+
     fn current(&self, snapshot: &Snapshot, frames: &[Bounds], since: Instant) -> bool {
         self.time >= since
             && self.time.elapsed() < TTL
@@ -254,12 +289,12 @@ fn line_boxes(
                 .iter()
                 .any(|s| s.role == "line" && s.runtime == *runtime);
         if !already_sampled
-            && request.time.elapsed() < BUDGET
+            && !request.expired()
             && let Ok(ranges) = pattern.GetVisibleRanges()
             && let Ok(count) = ranges.Length()
         {
             for i in 0..count.min(6) {
-                if request.time.elapsed() >= BUDGET {
+                if request.expired() {
                     break;
                 }
                 if let Ok(range) = ranges.GetElement(i) {
@@ -360,8 +395,28 @@ fn eligible(pid: i32, password: bool, offscreen: bool) -> bool {
     pid > 0 && pid as u32 != std::process::id() && !password && !offscreen
 }
 
+fn geometry_cache(client: &IUIAutomation) -> windows::core::Result<IUIAutomationCacheRequest> {
+    // Batch the five geometric and eligibility properties into the same
+    // cross-process request. No names, value properties or text are cached.
+    unsafe {
+        let cache = client.CreateCacheRequest()?;
+        for id in [
+            UIA_ProcessIdPropertyId,
+            UIA_IsPasswordPropertyId,
+            UIA_IsOffscreenPropertyId,
+            UIA_BoundingRectanglePropertyId,
+            UIA_ControlTypePropertyId,
+        ] {
+            cache.AddProperty(id)?;
+        }
+        Ok(cache)
+    }
+}
+
+#[allow(non_upper_case_globals)] // Windows SDK control types in matches!
 fn probe(
     client: &IUIAutomation,
+    cache: &IUIAutomationCacheRequest,
     request: &Request,
     p: POINT,
     out: &mut Vec<Surface>,
@@ -369,36 +424,46 @@ fn probe(
     // SAFETY: all interfaces are acquired and released on this one MTA
     // worker. Unavailable providers and failed privacy checks skip the probe.
     unsafe {
-        let mut element = client.ElementFromPoint(p)?;
+        stats::count(&stats::PROBES);
+        let mut element = client.ElementFromPointBuildCache(p, cache)?;
         let walker = client.ControlViewWalker()?;
         let mut chain = Vec::new();
         for level in 0..3 {
-            let pid = element.CurrentProcessId()?;
+            let pid = element.CachedProcessId()?;
             if level > 0 && pid <= 0 {
                 break;
             }
             if !eligible(
                 pid,
-                element.CurrentIsPassword()?.as_bool(),
-                element.CurrentIsOffscreen()?.as_bool(),
+                element.CachedIsPassword()?.as_bool(),
+                element.CachedIsOffscreen()?.as_bool(),
             ) {
                 return Ok(());
             }
             chain.push(element.clone());
-            let Ok(parent) = walker.GetParentElement(&element) else {
+            if level == 2 {
+                break;
+            }
+            if request.expired() {
+                return Ok(());
+            }
+            let Ok(parent) = walker.GetParentElementBuildCache(&element, cache) else {
                 break;
             };
             element = parent;
         }
         for (level, item) in chain.iter().enumerate() {
-            let r = item.CurrentBoundingRectangle()?;
+            if request.expired() {
+                break;
+            }
+            let r = item.CachedBoundingRectangle()?;
             let bounds = Bounds {
                 x: r.left,
                 y: r.top,
                 width: r.right.saturating_sub(r.left),
                 height: r.bottom.saturating_sub(r.top),
             };
-            let kind = item.CurrentControlType()?;
+            let kind = item.CachedControlType()?;
             // A hit on an icon or a label can have a useful enclosing
             // tab, table cell, toolbar button or shell item as its parent.
             let role = role(kind);
@@ -406,8 +471,18 @@ fn probe(
             if level == 0 || role != "control" {
                 request.push(p, bounds, role, &id, out);
             }
-            if out.len() >= LIMIT || request.time.elapsed() >= BUDGET {
+            if out.len() >= LIMIT || request.expired() {
                 break;
+            }
+            if !matches!(
+                kind,
+                UIA_EditControlTypeId
+                    | UIA_DocumentControlTypeId
+                    | UIA_TextControlTypeId
+                    | UIA_CustomControlTypeId
+                    | UIA_PaneControlTypeId
+            ) {
+                continue;
             }
             let Ok(pattern) =
                 item.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
@@ -421,13 +496,18 @@ fn probe(
     Ok(())
 }
 
-type ResultBatch = (Request, Vec<Surface>);
+type ResultBatch = (Request, Vec<Surface>, f64);
 pub(super) struct Worker {
+    pub(super) idle: bool,
+    pub(super) preset: Preset,
+    pub(super) last_ms: f64,
     pub(super) sequence: u32,
-    tx: SyncSender<Request>,
+    tx: SyncSender<Option<Request>>,
+    cancelled: Arc<AtomicBool>,
     rx: Receiver<ResultBatch>,
     last: Option<ResultBatch>,
     next: Instant,
+    next_discovery: Instant,
     since: Instant,
     phase: usize,
     last_poll: Instant,
@@ -435,7 +515,7 @@ pub(super) struct Worker {
 
 impl Worker {
     pub(super) fn new() -> Option<Self> {
-        let (tx, requests) = mpsc::sync_channel::<Request>(0);
+        let (tx, requests) = mpsc::sync_channel::<Option<Request>>(0);
         let (results, rx) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("ui-geometry".into())
@@ -450,34 +530,56 @@ impl Worker {
                         None,
                         CLSCTX_INPROC_SERVER,
                     ) {
+                        let cache = geometry_cache(&client);
                         let mut listening = false;
                         loop {
-                            let request = match requests.recv_timeout(Duration::from_millis(700)) {
-                                Ok(request) => request,
-                                Err(mpsc::RecvTimeoutError::Timeout) => {
+                            let received = if listening {
+                                requests.recv_timeout(Duration::from_millis(700))
+                            } else {
+                                requests
+                                    .recv()
+                                    .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                            };
+                            let request = match received {
+                                Ok(Some(request)) => request,
+                                Ok(None) | Err(mpsc::RecvTimeoutError::Timeout) => {
                                     if listening {
                                         let _ = client.RemoveAllEventHandlers();
                                         listening = false;
                                     }
-                                    match requests.recv() {
-                                        Ok(request) => request,
-                                        Err(_) => break,
-                                    }
+                                    continue;
                                 }
                                 Err(_) => break,
                             };
-                            if !listening {
+                            if !listening && !request.expired() {
                                 subscribe(&client);
                                 listening = true;
                             }
+                            let start = Instant::now();
                             let mut out = Vec::new();
-                            for &p in &request.probes {
-                                if out.len() >= LIMIT || request.time.elapsed() > BUDGET {
+                            for (i, &p) in request.probes.iter().enumerate() {
+                                if out.len() >= LIMIT || request.expired() {
                                     break;
                                 }
-                                let _ = probe(&client, &request, p, &mut out);
+                                if !allowed(p, input::latest(), request.tracking && i == 0) {
+                                    continue;
+                                }
+                                if let Ok(cache) = &cache {
+                                    let _ = probe(&client, cache, &request, p, &mut out);
+                                }
                             }
-                            let _ = results.try_send((request, out));
+                            if request.cancelled.load(Ordering::Acquire) {
+                                if listening {
+                                    let _ = client.RemoveAllEventHandlers();
+                                    listening = false;
+                                }
+                                continue;
+                            }
+                            let _ = results.try_send((
+                                request,
+                                out,
+                                start.elapsed().as_secs_f64() * 1000.,
+                            ));
                         }
                         let _ = client.RemoveAllEventHandlers();
                     }
@@ -486,44 +588,73 @@ impl Worker {
             })
             .ok()?;
         Some(Self {
+            idle: false,
+            preset: Preset::default(),
+            last_ms: 0.,
             sequence: 0,
             last_poll: Instant::now(),
             tx,
+            cancelled: Arc::default(),
             rx,
             last: None,
             next: Instant::now(),
+            next_discovery: Instant::now(),
             since: Instant::now(),
             phase: 0,
         })
     }
 
     pub(super) fn clear(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.cancelled = Arc::default();
+        let _ = self.tx.try_send(None);
         self.since = Instant::now();
+        self.next = self.since;
+        self.next_discovery = self.since;
         self.last = None;
+        self.last_ms = 0.;
     }
 
-    pub(super) fn poll(&mut self, snapshot: &Snapshot, interest: Option<[i32; 2]>) -> Vec<Surface> {
+    pub(super) fn poll(
+        &mut self,
+        snapshot: &Snapshot,
+        interest: Option<[i32; 2]>,
+        held: bool,
+    ) -> Vec<Surface> {
         let now = Instant::now();
         let mut sorted: Vec<_> = snapshot.windows.iter().chain(&snapshot.taskbars).collect();
         sorted.sort_unstable_by_key(|f| f.z_order);
         let owners: Vec<_> = sorted.iter().map(|f| f.id.clone()).collect();
         let frames: Vec<_> = sorted.into_iter().map(|f| f.bounds).collect();
-        if let Ok(batch) = self.rx.try_recv() {
+        if let Ok(batch) = self.rx.try_recv()
+            && !batch.0.cancelled.load(Ordering::Acquire)
+        {
+            self.last_ms = batch.2;
             self.sequence = self.sequence.wrapping_add(1);
             self.last = Some(batch);
         }
         let changed = self
             .last
             .as_ref()
-            .is_some_and(|(req, _)| req.frames != frames || req.owners != owners);
+            .is_some_and(|(req, _, _)| req.frames != frames || req.owners != owners);
         if (now >= self.next
             || ((changed || DIRTY.load(Ordering::Relaxed))
                 && self.last_poll.elapsed() >= Duration::from_millis(95)))
+            && (!snapshot.rapid || held)
             && let Some(b) = snapshot.overlay
         {
             DIRTY.store(false, Ordering::Relaxed);
             self.last_poll = now;
-            self.next = now + Duration::from_millis(if interest.is_some() { 125 } else { 310 });
+            let (delay, budget, max_probes) = match (self.preset, self.idle, interest.is_some()) {
+                (Preset::Quality, _, true) => (65, 60, 9),
+                (_, _, true) => (105, 50, 5),
+                (_, true, _) => (325, 34, 4),
+                (Preset::Eco, _, _) => (350, 36, 5),
+                (Preset::Balanced, _, _) => (300, 65, 9),
+                (Preset::Quality, _, _) => (185, 95, 16),
+            };
+            self.next = now + Duration::from_millis(delay);
+            let targeted = interest.is_some() && (snapshot.rapid || now < self.next_discovery);
             let x = b.x + b.width / 2;
             let y = b.y + b.height * 36 / 80;
             // Probe just outside the transparent webview. Some providers
@@ -551,12 +682,14 @@ impl Worker {
             if let Some([x, y]) = interest {
                 probes.insert(0, POINT { x, y });
             }
+            let mut cached = &[][..];
             // Revisit a bounded subset of discovered controls between the
             // wider discovery passes. Prefer the current target above.
-            if let Some((req, previous)) = &self.last
+            if let Some((req, previous, _)) = &self.last
                 && req.owners == owners
                 && req.current(snapshot, &frames, self.since)
             {
+                cached = previous.as_slice();
                 for item in previous.iter().rev().take(4) {
                     let b = item.bounds;
                     let point = POINT {
@@ -571,7 +704,11 @@ impl Worker {
                     }
                 }
             }
-            if self.phase.is_multiple_of(3) && !snapshot.monitors.is_empty() {
+            let wide = !self.idle && interest.is_none() && self.phase.is_multiple_of(3);
+            if wide {
+                probes.truncate(3);
+            }
+            if wide && !snapshot.monitors.is_empty() {
                 let m = snapshot.monitors[self.phase / 3 % snapshot.monitors.len()];
                 let k = (self.phase / 3 % 11) as i32;
                 for (a, b) in [(3, 5), (7, 5), (1 + k * 3 % 9, 1 + k * 7 % 9)] {
@@ -580,9 +717,10 @@ impl Worker {
                         y: m.y + m.height * b / 10,
                     });
                 }
+                // Discover application chrome away from caption buttons.
                 probes.push(POINT {
                     x: m.x + m.width * (k + 1) / 12,
-                    y: m.y + 24,
+                    y: m.y + 72,
                 });
                 probes.push(POINT {
                     x: m.x + 36,
@@ -616,16 +754,52 @@ impl Worker {
                     });
                 }
             }
+            // Keep the attached control first. Cycle the remaining broad
+            // probes so a small budget still covers tabs, bars and icons.
+            if wide && probes.len() > 3 {
+                let shift = (self.phase / 3) % (probes.len() - 3);
+                probes[3..].rotate_left(shift);
+            }
+            let pointer = input::latest();
+            let mut selected = Vec::new();
+            let limit = if targeted { 1 } else { probes.len() };
+            for (i, p) in probes.into_iter().take(limit).enumerate() {
+                let gripping = i == 0 && held;
+                if snapshot.monitors.iter().any(|m| contains(*m, p))
+                    && allowed(p, pointer, gripping)
+                    && ((gripping && pointer.down) || !hovered_control(p, pointer, cached))
+                    && !selected
+                        .iter()
+                        .any(|q: &POINT| q.x.abs_diff(p.x) < 12 && q.y.abs_diff(p.y) < 12)
+                {
+                    selected.push(p);
+                    if selected.len() >= max_probes || snapshot.rapid {
+                        break;
+                    }
+                }
+            }
             self.phase = self.phase.wrapping_add(1);
-            let _ = self.tx.try_send(Request {
-                time: now,
-                owners: owners.clone(),
-                frames: frames.clone(),
-                monitors: snapshot.monitors.clone(),
-                probes,
-            });
+            if !selected.is_empty() {
+                let tracking = held
+                    && selected
+                        .first()
+                        .is_some_and(|p| Some([p.x, p.y]) == interest);
+                let submitted = self.tx.try_send(Some(Request {
+                    cancelled: self.cancelled.clone(),
+                    tracking,
+                    budget: Duration::from_millis(budget),
+                    time: now,
+                    owners: owners.clone(),
+                    frames: frames.clone(),
+                    monitors: snapshot.monitors.clone(),
+                    probes: selected,
+                }));
+                if submitted.is_ok() && !targeted {
+                    self.next_discovery = now + discovery_interval(self.preset);
+                }
+            }
         }
-        if let Some((req, surfaces)) = &self.last
+        if let Some((req, surfaces, _)) = &self.last
             && req.owners == owners
             && req.time >= self.since
             && req.monitors == snapshot.monitors
@@ -633,7 +807,7 @@ impl Worker {
             if req.current(snapshot, &frames, self.since) {
                 return surfaces.clone();
             }
-            if req.time.elapsed() < BUDGET {
+            if req.time.elapsed() < TRANSLATION_TTL {
                 return surfaces
                     .iter()
                     .filter_map(|s| req.translated(s, &frames))
@@ -649,6 +823,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cached_wide_controls_are_skipped_even_beyond_the_pointer_halo() {
+        let mut pointer = input::Sample::default();
+        pointer.record((-5, 20), false, Duration::ZERO);
+        let line = Surface {
+            bounds: Bounds {
+                x: -510,
+                y: 15,
+                width: 540,
+                height: 16,
+            },
+            line: true,
+            role: "line",
+            runtime: None,
+            parent: None,
+        };
+        let p = POINT { x: -400, y: 20 };
+        assert!(allowed(p, pointer, false));
+        assert!(hovered_control(p, pointer, std::slice::from_ref(&line)));
+        assert!(!hovered_control(POINT { x: -400, y: 50 }, pointer, &[line]));
+        assert!(!hovered_control(p, pointer, &[]));
+    }
+
+    #[test]
+    fn suppress_hover_and_defer_discovery_during_a_sweep_but_keep_drag_tracking() {
+        let mut pointer = input::Sample::default();
+        let hover = POINT { x: -155, y: 20 };
+        let far = POINT { x: -900, y: 333 };
+        pointer.record((-160, 22), false, Duration::ZERO);
+        assert!(!allowed(hover, pointer, false));
+        assert!(allowed(far, pointer, false));
+        pointer.record((-90, 25), false, Duration::from_millis(24));
+        assert!(!allowed(far, pointer, false));
+        assert!(allowed(far, pointer, true));
+        assert!(!allowed(hover, pointer, true));
+        pointer.down = true;
+        assert!(!allowed(hover, pointer, false));
+        assert!(allowed(hover, pointer, true));
+    }
+
+    #[test]
     #[ignore = "requires an interactive Windows session with accessible content"]
     fn live_geometry_probe() {
         // Read-only smoke test. Only the sampling location is supplied by
@@ -659,8 +873,10 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         let mut repeats = 0;
         let mut sample = 0;
+        let mut total_ms = 0.;
+        let mut titles = super::super::Captions::default();
         for _ in 0..36 {
-            let mut snapshot = super::super::desktop(std::ptr::null_mut());
+            let mut snapshot = super::super::desktop(std::ptr::null_mut(), &mut titles);
             windows = windows.max(snapshot.windows.len());
             let m = snapshot.monitors.first().expect("no interactive monitor");
             snapshot.overlay = Some(Bounds {
@@ -669,9 +885,10 @@ mod tests {
                 width: 160,
                 height: 160,
             });
-            let batch = worker.poll(&snapshot, None);
+            let batch = worker.poll(&snapshot, None, false);
             if sample != worker.sequence {
                 sample = worker.sequence;
+                total_ms += worker.last_ms;
                 let mut counts = [0; 4];
                 let mut current = std::collections::HashSet::new();
                 for surface in batch {
@@ -691,6 +908,10 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(67));
         }
+        println!(
+            "Mean UIA probe batch {:.2} ms",
+            total_ms / f64::from(sample.max(1))
+        );
         println!(
             "windows {windows}, batches {sample}, peak surfaces/lines/owned/identified {peaks:?}, recurring provider IDs {repeats}"
         );
@@ -728,6 +949,9 @@ mod tests {
             height: 400,
         };
         let req = Request {
+            cancelled: Arc::default(),
+            tracking: false,
+            budget: Duration::from_millis(60),
             time: Instant::now(),
             frames: vec![front, owner],
             owners: vec!["a".into(), "b".into()],
@@ -785,6 +1009,9 @@ mod tests {
             ..Default::default()
         };
         let mut req = Request {
+            cancelled: Arc::default(),
+            tracking: false,
+            budget: Duration::from_millis(60),
             owners: vec![],
             time: now,
             frames: vec![a, b],
@@ -814,6 +1041,9 @@ mod tests {
             height: 100,
         };
         let req = Request {
+            cancelled: Arc::default(),
+            tracking: false,
+            budget: Duration::from_millis(60),
             owners: vec![],
             time: Instant::now(),
             frames: vec![front, screen],

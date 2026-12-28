@@ -31,7 +31,8 @@ export function findGrip(surfaces: readonly Surface[], tip: Point, radius: numbe
   reach?: Circle): Grip | undefined {
   let grip: Grip | undefined;
   for (const { start, end, windowId, side, origin, twoSided, object } of surfaces) {
-    if (object?.visible===false) continue;
+    if (object?.visible===false || tip.x+radius<start.x || tip.x-radius>end.x ||
+        tip.y+radius<start.y || tip.y-radius>end.y) continue;
     const along = axis(side);
     if (twoSided && body) {
       // A curling tip can cross its own root. Use the body's approach
@@ -52,22 +53,28 @@ export function findGrip(surfaces: readonly Surface[], tip: Point, radius: numbe
       hi = Math.min(hi, reach[along]+half);
       if (lo > hi) continue;
     }
-    const point = {x:start.x, y:start.y};
-    point[along] = clamp(tip[along], lo, hi);
-    const gap = Math.hypot(point.x - tip.x, point.y - tip.y);
+    const value = clamp(tip[along], lo, hi);
+    const across = along === "x" ? "y" : "x";
+    const gap = Math.hypot(value - tip[along], start[across] - tip[across]);
     if (gap <= radius) {
       radius = gap;
-      grip = { windowId, side, offset: point[along] - origin[along] };
+      grip = { windowId, side, offset: value - origin[along] };
     }
   }
   return grip;
 }
 
+export function anchorOn(surface:Surface, grip:Grip):Point|undefined {
+  if (grip.windowId !== surface.windowId || grip.side !== surface.side) return;
+  const along=axis(surface.side);
+  const value=surface.origin[along]+grip.offset;
+  if (value<surface.start[along] || value>surface.end[along]) return;
+  return along==="x" ? {x:value,y:surface.start.y} : {x:surface.start.x,y:value};
+}
+
 export function gripPoint(surfaces: readonly Surface[], grip: Grip): Point | undefined {
-  for (const { windowId, side, start, end, origin } of surfaces) {
-    if (grip.windowId !== windowId || grip.side !== side) continue;
-    const along = axis(side);
-    const value = origin[along] + grip.offset;
-    if (value >= start[along] && value <= end[along]) return { ...start, [along]: value };
+  for (const surface of surfaces) {
+    const anchor=anchorOn(surface,grip);
+    if (anchor) return anchor;
   }
 }

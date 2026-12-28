@@ -1,4 +1,5 @@
 use super::{Foothold, Origin, SIZE, Terrain};
+use std::hash::{DefaultHasher, Hasher};
 
 #[cfg(test)]
 mod tests;
@@ -21,13 +22,20 @@ pub(super) struct Analyzer {
     // Only coarse luminance statistics survive a call. Index by physical
     // location, so walking across a still paragraph does not reset every tile.
     previous: Vec<Tile>,
+    scratch: Vec<Tile>,
+    gray: Vec<u8>,
+    edges: Vec<u8>,
+    fingerprint: Option<u64>,
+    repeats: u8,
+    stable_result: Option<Terrain>,
     origin: Option<Origin>,
 }
 
 impl Analyzer {
     fn stability(&mut self, origin: Origin, gray: &[u8]) {
         let tile = TILE as i32;
-        let mut next = vec![Tile::default(); SIDE * SIDE];
+        let mut next = std::mem::take(&mut self.scratch);
+        next.resize(SIDE * SIDE, Tile::default());
         let shift = self.origin.and_then(|(x, y)| {
             let (dx, dy) = (origin.0.checked_sub(x)?, origin.1.checked_sub(y)?);
             (dx % tile == 0 && dy % tile == 0).then_some((dx / tile, dy / tile))
@@ -58,12 +66,55 @@ impl Analyzer {
                 }
             }
         }
-        self.previous = next;
+        self.scratch = std::mem::replace(&mut self.previous, next);
         self.origin = Some(origin);
     }
 
+    pub(super) fn unchanged(&self, origin: Origin) -> Option<Terrain> {
+        if self.origin == Some(origin) {
+            self.stable_result.clone()
+        } else {
+            None
+        }
+    }
+
     pub(super) fn analyze(&mut self, origin: Origin, bgra: &[u8], pitch: usize) -> Terrain {
-        let mut gray = Vec::with_capacity(SIZE * SIZE);
+        // Repeated frames must still earn the normal three stability samples.
+        // Exclude GPU row padding and keep only a fingerprint and geometry.
+        let mut hash = DefaultHasher::new();
+        for row in bgra.chunks(pitch).take(SIZE) {
+            hash.write(&row[..SIZE * 4]);
+        }
+        let key = hash.finish();
+        if self.origin == Some(origin) && self.fingerprint == Some(key) {
+            if let Some(result) = &self.stable_result {
+                return result.clone();
+            }
+            self.repeats = self.repeats.saturating_add(1);
+        } else {
+            self.fingerprint = Some(key);
+            self.repeats = 1;
+            self.stable_result = None;
+        }
+        let mut gray = std::mem::take(&mut self.gray);
+        gray.clear();
+        gray.reserve(SIZE * SIZE);
+        let result = self.process(origin, bgra, pitch, &mut gray);
+        gray.fill(0);
+        self.gray = gray;
+        if self.repeats >= STABLE {
+            self.stable_result = Some(result.clone());
+        }
+        result
+    }
+
+    fn process(
+        &mut self,
+        origin: Origin,
+        bgra: &[u8],
+        pitch: usize,
+        gray: &mut Vec<u8>,
+    ) -> Terrain {
         let mut sum = [0u32; 3];
         for row in bgra.chunks(pitch).take(SIZE) {
             for &[b, g, r, _] in row[..SIZE * 4].as_chunks::<4>().0 {
@@ -74,8 +125,8 @@ impl Analyzer {
                 sum[2] += b;
             }
         }
-        self.stability(origin, &gray);
-        let features = super::components::extract(&gray, origin);
+        self.stability(origin, gray);
+        let features = super::components::extract(gray, origin);
         let rgb = sum.map(|v| (v / (SIZE * SIZE) as u32) as u8);
         if !self.previous.iter().any(|cell| cell.age >= STABLE) {
             return Terrain {
@@ -86,7 +137,8 @@ impl Analyzer {
             };
         }
 
-        let mut edges = vec![0; SIZE * SIZE];
+        let edges = &mut self.edges;
+        edges.resize(SIZE * SIZE, 0);
         let stable = |x: usize, y: usize| self.previous[y / TILE * SIDE + x / TILE].age >= STABLE;
         for y in 1..SIZE - 1 {
             for x in 1..SIZE - 1 {
@@ -97,7 +149,7 @@ impl Analyzer {
                     edges[i] = BLOCKED;
                     continue;
                 }
-                let direction = sobel(&gray, i);
+                let direction = sobel(gray, i);
                 edges[i] = match direction {
                     HORIZONTAL if stable(x, y - 1) && stable(x, y + 1) => HORIZONTAL,
                     VERTICAL if stable(x - 1, y) && stable(x + 1, y) => VERTICAL,
@@ -109,7 +161,7 @@ impl Analyzer {
             features,
             sample: None,
             rgb,
-            footholds: group(&edges, origin),
+            footholds: group(edges, origin),
         }
     }
 }

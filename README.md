@@ -26,9 +26,9 @@ Inky starts with a short pull along the dock when one is detected. Each arm can 
 
 The planner weighs curiosity, energy, boredom, attention, playfulness, fear, fatigue and confidence. Each monitor has a 5 × 4 grid of recent visits. The grid fades over time. Recent destinations and repeated visits to the perimeter make a trip inland more likely. Inky can look at the cursor without approaching it. Pursuits last at most 3.2 seconds before a pause or a fresh decision. After a manual drag, Inky waits briefly before exploring again. The test circle remains manual.
 
-In the playground, open **Preview** and enable **Debug navigation**. On Windows, leave **Roam automatically** on and open **Debug navigation…** from the tray. This separate view uses the running overlay's actual desktop geometry. Select **Follow Inky up close** and **IDs and confidence** to see individual lines, control types and outlines. Close the map to stop debug frames. The map clears when roaming stops.
+In the playground, open **Preview** and enable **Debug navigation**. On Windows, leave **Roam automatically** on and open **Debug navigation and performance…** from the tray. This separate view uses the running overlay's actual desktop geometry. Select **Follow Inky up close** and **IDs and confidence** to see individual lines, control types and outlines. Close the map to stop debug frames. The map clears when roaming stops.
 
-Green boxes are UI Automation detections, pink outlines are local visual detections, and turquoise marks windows. Dim boxes are temporarily missed observations. The gold dashed route, orange candidate holds, mint anchors, violet arms, pink forces, blue velocity vectors and white gravity arrow show how the motion is generated. The readout includes the behavior, physics state, arm loads, most recent grip failure, and measured snapshot, UIA batch and visual sample rates. The visual counter includes reanalysis of an unchanged crop.
+Green boxes are UI Automation detections, pink outlines are local visual detections, and turquoise marks windows. Dim boxes are temporarily missed observations. The gold dashed route, orange candidate holds, mint anchors, violet arms, pink forces, blue velocity vectors and white gravity arrow show how the motion is generated. The readout includes the behavior, physics state, arm loads, most recent grip failure, and measured snapshot, UIA batch and visual sample rates. The visual rate counts delivered samples, including reused stable results.
 
 ### Adjusting movement
 
@@ -54,9 +54,46 @@ The **UI Automation terrain (geometry only)** tray switch controls a separate lo
 
 Depending on what an application exposes, the worker can find text lines and visible range rectangles, list and tree items, shell icons, buttons, tabs, menu items, dropdowns, inputs, toggles, tables, cells, toolbars, sliders, scrollbars, thumbs and titles. It can sample browser, chat, editor and terminal content without identifying applications. A large container alone may provide no usable line or control.
 
-Menu, window and text changes can request earlier reconciliation. The worker normally schedules a batch every 310 ms, or every 125 ms while tracking a target. Slow providers may take longer. There is no queue of outstanding requests. Results expire after 900 ms. A recent batch from a translating window can follow its owner if size, stacking and visibility permit it. A call already in progress may finish after switching the source off.
+Top-level menu and window events and changed frame geometry can request earlier reconciliation. Text changes are detected by bounded geometry polling. There is no desktop-wide text-change subscription. Balanced requests a batch after 300 ms, or after 105 ms with a target. The scanner tick rounds these intervals up. A UIA cache request batches the process, password, offscreen, rectangle and control type checks. Cooperative time budgets stop new probes between calls. A blocked provider can exceed a budget, but no UIA work runs in the animation loop. Slow providers may take longer. There is no queue of outstanding requests. Results expire after 900 ms. A recent batch from a translating window can follow its owner if size, stacking and visibility permit it. A call already in progress may finish after switching the source off.
 
 The tracker matches geometry by parent, role, runtime identity, shape, overlap and predicted motion. Multiple distinctive line widths can establish a shared scroll displacement. Covered or removed windows invalidate contacts immediately on the next scan. A missing line can remain attached for a short grace period with decreasing confidence. A provider may reuse an ID across many rows. Identical rows and replacements at the same size and location can be ambiguous. Sampling can miss small controls or very rapid changes.
+
+## Performance controls
+
+Right-click the OctoDesk tray icon and open **Performance**. Switching a preset keeps the current route, physics, size, interaction and capture preference. Each launch starts in Balanced with Smart Terrain off.
+
+| Preset | Active frame target | Nominal window scans | UIA probe limit per ordinary batch |
+| --- | ---: | ---: | ---: |
+| Eco | 30 FPS | 10 Hz | 5 |
+| Balanced | 60 FPS | 12 Hz | 9 |
+| High Quality | 60 FPS | 15 Hz | 16 |
+
+The simulation retains 60 fixed steps per second, including two steps per normal Eco frame. It drops excess elapsed time after six steps. A refresh-aligned clock keeps fractional phase on fast displays. A watchdog takes over if WebView2 stops delivering animation frames. A busy native move can delay presentation while physics continues for up to 65 ms. The next available frame uses the latest position and matching mask. Pressure on the compositor or a blocked WebView can still delay presentation.
+
+Resting targets 15 FPS and sleeping or manual previews target 10 FPS. Quiet scanning backs off to 4–6 Hz. Tracking a target or a mouse drag can raise window scanning to 15 Hz. Smart Terrain requests roughly 5–8 Hz during activity and backs off while quiet. GPU readiness, display changes and deadlines can reduce the delivered rate. Hide, Pause and Playground Mode suspend the desktop workload. Manual circle mode keeps its native input path.
+
+Open **Debug navigation and performance…** in Desktop Mode with **Roam automatically** checked. The inspector is closed by default. After a second, its lower panel shows the frame rate, mean interval, P95 and P99, missed deadlines, physics, drawing, mask and IPC timings, scan rates, object count and navigation rebuild frequency. Frame counts measure overlay frame processing, including frames where the indexed image is identical and the upload is skipped. Canvas uploads are counted separately. Missed deadlines use the current adaptive target. The IPC metric times acknowledged movement and sprite mask commands. Native values show the most recent scan, UIA batch, patch call and SetWindowPos duration. Zero can mean no sample. These timings do not measure physical monitor presentation. Close the inspector before measuring normal process totals.
+
+## Comparing desktop hover response
+
+The Windows tray has **Developer diagnostics (session only)**. All six overrides start unchecked, can be combined and clear on Quit. Each one temporarily overrides the normal settings. Reversing an override restores the underlying preference, including Smart Terrain if you previously enabled it.
+
+| Switch | What changes while checked |
+| --- | --- |
+| Permanent click-through | Stops mask publication, hit tests and dragging. The input worker still samples the pointer for behavior. |
+| Disable cursor tracking | Parks the input worker after restoring click-through. Stops cursor and primary-button reads, including reads from the movement path. |
+| Disable native window repositioning | Keeps the sprite animating in a stationary overlay. Suppresses motion requests, manual drag, resizing and reset. The simulation rebases on the actual overlay before moving again. |
+| Disable UI Automation | Cancels outstanding probe batches between provider calls, unsubscribes and parks the geometry worker. Window scanning can continue. |
+| Disable screen capture | Releases the local capture source and stops patch analysis. This switch never enables Smart Terrain. |
+| Disable environmental scanning | Parks the desktop scanner, UI Automation and capture. The creature can roam within the current work area. Only overlay position and monitor work area are requested on entry or resynchronization. Native hit testing continues independently. |
+
+The input worker shares its latest physical cursor sample with the scanner. New sprite masks do not force a poll. The target interval ranges from 10 ms near the overlay to 48 ms at a distance. A quick approach from far away can still beat the next poll. In that case the underlying app keeps the original press. A stale sprite mask expires after two seconds. The test ellipse only changes when its physical shape changes or it is removed.
+
+The scanner caches standard title-bar geometry for two seconds, translates it with a moving frame, and defers refreshes near hovered captions and during rapid sweeps. Ordinary frame bounds and occlusion remain live. UI Automation uses the current layout to skip controls that span the pointer. During target tracking, wider surveys are spaced by at least 240 ms in Balanced and Eco or 180 ms in High Quality. Fast cursor motion defers exploration. An active grip can still request one targeted probe, including a hovered control during an active drag.
+
+For short intermediate moves away from the pointer, Inky uses up to two logical pixels of existing transparent padding with a matching hit mask. The next native move takes the latest physical position. Moving grips, nearby pointer interaction and large steps bypass this optimization.
+
+See [Windows hover comparisons and manual checks](PERFORMANCE.md#desktop-hover-comparison) for diagnostics, measurement limitations and the repeatable test sequence.
 
 ## Smart Terrain Mode
 
@@ -65,7 +102,7 @@ The tracker matches geometry by parent, role, runtime identity, shape, overlap a
 ### What the detector uses
 
 - Before acquiring a frame, Rust requests [Windows capture exclusion](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowdisplayaffinity) on its own overlay and checks the [reported display affinity](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowdisplayaffinity). If the check fails, visual analysis is unavailable. This flag can affect other recording software. Windows 10 versions before 2004 lack full exclusion support. An affinity setting alone cannot verify the behavior of every graphics driver or capture tool.
-- [DXGI Desktop Duplication](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/desktop-dup-api) supplies a monitor surface on the GPU. D3D11 copies a 256 × 256 physical-pixel region near Inky into a staging texture before CPU access. The crop stays on one display and shifts in tile-sized steps. An unchanged desktop can reuse the current crop.
+- [DXGI Desktop Duplication](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/desktop-dup-api) supplies a monitor surface on the GPU. D3D11 copies a 256 × 256 physical-pixel region near Inky into a staging texture before CPU access. The crop stays on one display and shifts in tile-sized steps. Nonblocking acquisition and staging reads let the scanner defer an unfinished GPU copy. The retry retains the original crop and analyzer. An unchanged desktop can reuse the current crop. After three identical samples the analyzer caches a fingerprint and geometric result for that origin, ignoring padding. A changed patch or new origin invalidates the cache.
 - Rust converts the in-memory BGRA patch to grayscale, checks contrast, and applies 3 × 3 Sobel gradients. It groups short horizontal strokes across small gaps, accepts spans at least 32 pixels long, and looks for more continuous vertical rails at least 40 pixels long. This can pick up text baselines, code, chat bubble outlines, buttons, tables and scrollbars without classifying them.
 - Three stable samples are required for the traditional long spans. The detector compares coarse brightness averages in 8 × 8 tiles at matching desktop coordinates. A changed tile breaks the span. Trimming a still span at a crop boundary leaves the surviving contacts in place.
 - A second pass uses adaptive local contrast and connected components to group word shapes, rectangular outlines, dividers, icons and other contours in light or dark themes. This pass can follow motion without waiting for three stable samples. Up to 20 nearby shapes, six survey shapes, 16 stable spans and a mean RGB triple can be returned. Only the geometry, coarse shape descriptors, sample number and average color leave the analyzer. No screenshots, uploads, recognized text, keyboard history or telemetry are produced.
@@ -79,7 +116,7 @@ Low contrast, tiny fonts, dense textures and decorative lines can cause misses o
 
 ### Manual verification on Windows
 
-1. Use non-sensitive content. Open **Debug navigation…** with automatic roaming enabled and check **Follow Inky up close**. Keep the inspector away from the test area. Confirm **Smart Terrain off**. With UI Automation enabled, look for individual green line or control rectangles and stable IDs.
+1. Use non-sensitive content. Open **Debug navigation and performance…** with automatic roaming enabled and check **Follow Inky up close**. Keep the inspector away from the test area. Confirm **Smart Terrain off**. With UI Automation enabled, look for individual green line or control rectangles and stable IDs.
 2. Drag Inky so the center of the head is about one head diameter above a marked line or a restored window's title edge. At the default size this is about 33 logical pixels. Release and wait about three seconds for the arm readout to show a hold. For a vertical thumb, try placing Inky one diameter to its side. A clear space below makes falling easier to see.
 3. While the arm is attached, scroll smoothly a few pixels at a time, or drag the title bar slowly from outside the sprite. Watch the same ID, the tip moving first, and the body trailing. A fast scroll or large jump can stretch and release the hold. A mouse press that began in another application stays with it.
 4. Cover, minimize or close the supporting window, or remove a distinctive line in your own test document. Watch **Last loss** and the remaining arm loads. After the last grip fails, look for a fall followed by a side catch or landing, then recovery and renewed exploration. Repeat with another window or a thin line below.
@@ -87,9 +124,11 @@ Low contrast, tiny fonts, dense textures and decorative lines can cause misses o
 
 ### Measurements
 
-The window scanner targets 15 Hz. A 125 ms interval normally selects every other scan for local analysis, about 7.5 Hz. A target can raise that to 15 Hz. About once per second one sample surveys a distant target or rotating location. In a release build on the development machine the analyzer averaged 0.646 ms per 256 × 256 patch across 500 synthetic step-edge iterations. Reproduce with `cargo test --release --locked --manifest-path src-tauri/Cargo.toml --lib benchmark_analyzer -- --ignored --nocapture`.
+See the [Windows release comparison](PERFORMANCE.md) for test conditions, measured frame intervals, CPU and process memory, and the remaining checks.
 
-This measures the CPU image analyzer in isolation. A separate Windows release run with UI Automation on, local vision off and the inspector closed sampled the overlay plus six WebView2 processes. Across 15.57 seconds they used 3.93% of total CPU capacity on a 12-logical-processor machine. The final private memory total was 204.6 MiB, including 8.1 MiB for the Rust process. This exceeds the 120 MB target. The short run used an autonomous route and does not establish sustained CPU use or predict other desktops. Live duplication, overlay exclusion, transfer latency and capture-enabled performance still need verification.
+The release test uses a generated 256 × 256 step edge for 500 iterations, then changes one pixel on each of another 500 iterations. Run `cargo test --release --locked --manifest-path src-tauri/Cargo.toml --lib benchmark_analyzer -- --ignored --nocapture`. This measures CPU analysis only. The raster fixture never opens DXGI or accesses a screen.
+
+Run `npm test -- src/performance.bench.test.ts --silent=false` to measure synthetic world reconciliation, forced graph builds, route search, physics, rasterization and mask generation. The five cases use basic window geometry, UI Automation rectangles, simulated Smart Terrain spans, both sets of geometry and scrolling with window movement. Each runs 600 physics steps. These microbenchmarks vary with JIT warmup and system load. The production bridge rebuilds only when the layout changes.
 
 ## Windows geometry
 
@@ -138,7 +177,7 @@ OctoDesk registers only **Ctrl+Shift+O** with Windows. It does not record keyboa
 
 - `src-tauri/tauri.windows.conf.json` selects `overlay.html` on Windows. `src-tauri/src/overlay.rs` reapplies the configured size after creation to avoid the Windows minimum width. The overlay capability permits native drag and close.
 - `src-tauri/src/overlay/tray.rs` owns the tray menu, the emergency shortcut, and the visibility and pause settings. The overlay receives the current settings on startup and subsequent changes through a typed Tauri channel.
-- `src/overlay.ts` sends the hit mask with a native movement request. Stationary animation frames publish their own mask and use slower redraws while observing, resting or sleeping. `src-tauri/src/overlay/hitbox.rs` maps it to physical window pixels. `src-tauri/src/overlay/input.rs` calls Tauri's `set_ignore_cursor_events` only when the required state changes. While hidden or paused, the worker restores click-through and waits for a message without polling.
+- `src/overlay.ts` sends the hit mask with a native movement request. Stationary animation frames publish a mask only on change, resize or a 900 ms heartbeat. They use slower redraws while observing, resting or sleeping. `src-tauri/src/overlay/hitbox.rs` maps it to physical window pixels. `src-tauri/src/overlay/input.rs` calls Tauri's `set_ignore_cursor_events` only when the required state changes. While hidden or paused, the worker restores click-through and waits for a message without polling.
 - `src/nativeRoaming.ts` converts between physical desktop and sprite coordinates. It requests one native move at a time. Rust rejects stale positions and defers to manual input. `src/view/mockTerrain.ts` supplies the browser equivalent from the playground layout.
 - `src/simulation/navigation.ts` samples visible terrain and builds walking, reaching and ballistic links on demand. `utility.ts` scores activities. `exploration.ts` selects destinations and monitor crossings. `roaming.ts` advances the state machine and integrates traction and drag at 60 fixed steps per second. `src/view/roamingDebug.ts` renders the optional diagnostics in either environment.
 - `src/simulation/` holds the typed snapshots, mock state, coordinate conversions, drag constraints, and visible-edge calculations. Coordinates are CSS pixels measured from the top left of the work area. The window array is ordered from back to front.

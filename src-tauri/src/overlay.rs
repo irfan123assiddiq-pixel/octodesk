@@ -1,3 +1,4 @@
+pub mod diagnostics;
 mod hitbox;
 mod input;
 mod scanner;
@@ -19,13 +20,31 @@ use windows_sys::Win32::{
 };
 
 #[tauri::command]
+pub fn overlay_basics(
+    window: WebviewWindow,
+    controls: State<'_, tray::Controls>,
+) -> Option<scanner::Snapshot> {
+    if window.label() != "overlay" || !controls.diagnostics()?.no_scan {
+        return None;
+    }
+    Some(scanner::basics(window.hwnd().ok()?.0))
+}
+
+#[tauri::command]
 pub fn terrain_interest(
     window: WebviewWindow,
     scans: State<'_, Sender<scanner::Update>>,
     point: Option<[i32; 2]>,
+    idle: Option<bool>,
+    tracking: Option<bool>,
 ) {
     if window.label() == "overlay" {
-        let _ = scans.send(scanner::Update::Interest(point));
+        diagnostics::count(&diagnostics::HINTS);
+        let _ = scans.send(scanner::Update::Interest(
+            point,
+            idle.unwrap_or(false),
+            tracking.unwrap_or(false),
+        ));
     }
 }
 
@@ -39,9 +58,14 @@ pub fn move_creature(
     from: [i32; 2],
     to: [i32; 2],
 ) -> bool {
-    if window.label() != "overlay" || !controls.can_move() {
+    diagnostics::count(&diagnostics::MOVE_IPC);
+    let Some(policy) = controls.movement() else {
+        return false;
+    };
+    if window.label() != "overlay" {
         return false;
     }
+    let hitbox = hitbox.filter(|_| policy.interactive());
     let Ok(handle) = window.hwnd() else {
         return false;
     };
@@ -51,13 +75,20 @@ pub fn move_creature(
     unsafe {
         // A drag that began underneath stays click-through. Only a press
         // owned by the pet blocks a physical ride on a moving window.
-        if input::primary_down()
+        if policy.interactive()
+            && input::may_own_press()
             && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT == 0
         {
             return false;
         }
         if GetWindowRect(hwnd, &mut r) == 0 || from != [r.left, r.top] {
             return false;
+        }
+        if to == from {
+            if hitbox.is_some() {
+                let _ = updates.send(Update::Paint(hitbox));
+            }
+            return true;
         }
         let w = r.right - r.left;
         let h = r.bottom - r.top;
@@ -72,6 +103,8 @@ pub fn move_creature(
         if MonitorFromPoint(body, MONITOR_DEFAULTTONULL).is_null() {
             return false;
         }
+        diagnostics::count(&diagnostics::MOVES);
+        let started = std::time::Instant::now();
         let moved = SetWindowPos(
             hwnd,
             std::ptr::null_mut(),
@@ -81,6 +114,10 @@ pub fn move_creature(
             0,
             SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
         ) != 0;
+        scanner::MOVE_US.store(
+            started.elapsed().as_micros() as u32,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         if moved && hitbox.is_some() {
             let _ = updates.send(Update::Paint(hitbox));
         }
@@ -91,11 +128,16 @@ pub fn move_creature(
 #[tauri::command]
 pub fn set_overlay_hitbox(
     window: WebviewWindow,
+    controls: State<'_, tray::Controls>,
     updates: State<'_, Sender<Update>>,
     hitbox: Option<CanvasCircle>,
 ) -> Result<(), &'static str> {
     if window.label() != "overlay" {
         return Err("Only the overlay can publish its hitbox");
+    }
+    diagnostics::count(&diagnostics::MASK_IPC);
+    if hitbox.is_some() && !controls.diagnostics().is_some_and(|d| d.interactive()) {
+        return Ok(());
     }
     updates
         .send(Update::Paint(hitbox))
@@ -116,13 +158,14 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     // Position the hidden window before the first show. Keep input disabled
     // until the renderer supplies the first pixel mask.
+    diagnostics::count(&diagnostics::STYLES);
     let pass_through = window.set_ignore_cursor_events(true).is_ok();
     // Windows can impose its default minimum width during creation, before
     // the frameless window's size constraints are active.
     if let Err(error) = window.set_size(LogicalSize::new(config.width, config.height)) {
         eprintln!("Keeping the existing overlay size: {error}");
     }
-    if let Err(error) = scanner::reset(&window) {
+    if let Err(error) = scanner::reset(&window, true) {
         eprintln!("Unable to place OctoDesk by the taskbar: {error}");
         let _ = window.center();
     }
