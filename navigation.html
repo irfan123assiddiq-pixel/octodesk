@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OctoDesk · Navigation</title>
+  <style>
+    body { margin: 0; height: 100vh; display: grid; grid-template-rows: auto minmax(0,1fr) auto auto;
+      background: #101225; color: #f3f1ff; font: 14px "Segoe UI", sans-serif; }
+    canvas { width: 100%; height: 100%; min-height: 0; display: block; }
+    header {display:flex; gap:18px; padding:8px 16px; font-size:13px; background:#191a31}
+    #performance { display:flex; gap:24px; padding:8px 16px; background:#17162e }
+    #performance[hidden] { display:none }
+    footer { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+      max-height:34vh; overflow:auto;
+      background: #191a31; padding: 14px 20px; border-top: 1px solid #393952; }
+    pre { color: #adf3ea; margin: 0; font: 12px/1.35 Consolas, monospace; }
+    aside { display: grid; gap: 7px; font-size: 13px; }
+    span::before { content: "■"; color: var(--key); margin-right: 8px; }
+  </style>
+  <script type="module" src="/src/navigationMap.ts"></script>
+</head>
+<body>
+  <header>
+    <label><input type="checkbox" id="nearby"> Follow Inky up close</label>
+    <label><input type="checkbox" id="labels" checked> IDs and confidence</label>
+  </header>
+  <canvas aria-label="Desktop terrain, exploration heatmap, arm forces and planned path"></canvas>
+  <footer>
+    <pre id="state">Waiting for roaming…</pre>
+    <aside>
+      <span style="--key:#c99aff">Inky and arms</span>
+      <span style="--key:#ffcf62">Route and lines</span>
+      <span style="--key:#92ef86">UI controls</span>
+      <span style="--key:#fd99ed">Visual contours</span>
+      <span style="--key:#f5f4ff">Gravity</span>
+      <span style="--key:#31ebda">Window edges</span>
+      <span style="--key:#92cfff">Desktop limits</span>
+      <span style="--key:#ff964d">Candidates</span>
+      <span style="--key:#aaffde">Arm grips</span>
+      <span style="--key:#ff567d">Pull forces</span>
+      <span style="--key:#6cbaff">Velocity</span>
+      <span style="--key:#ff7752">Recent visits</span>
+    </aside>
+  </footer>
+  <section id="performance" hidden><pre id="frame"></pre><pre id="native"></pre></section>
+</body>
+</html>

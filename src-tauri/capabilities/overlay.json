@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/windows-schema.json",
+  "identifier": "overlay",
+  "description": "Allow native drag, close and local navigation inspector events.",
+  "platforms": ["windows"],
+  "windows": ["overlay"],
+  "permissions": [
+    "core:window:allow-start-dragging",
+    "core:window:allow-close",
+    "core:event:allow-emit-to"
+  ]
+}

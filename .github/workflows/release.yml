@@ -1,0 +1,102 @@
+name: Build OctoDesk Windows Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Windows Installer
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Setup Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify application version
+        shell: pwsh
+        run: |
+          $config = Get-Content src-tauri/tauri.conf.json -Raw |
+            ConvertFrom-Json
+
+          $expected = "v$($config.version)"
+
+          if ($env:GITHUB_REF_NAME -ne $expected) {
+            throw "Git tag must match application version $expected"
+          }
+
+      - name: Run frontend tests
+        run: npm test
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Run Rust tests
+        working-directory: src-tauri
+        run: cargo test --locked
+
+      - name: Build NSIS installer
+        run: npm run tauri build -- --bundles nsis
+
+      - name: Create draft GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $files = @(
+            Get-ChildItem `
+              -Path "src-tauri/target/release/bundle/nsis" `
+              -Filter "*-setup.exe"
+          )
+
+          if ($files.Count -eq 0) {
+            throw "NSIS installer was not found."
+          }
+
+          $checksums = foreach ($file in $files) {
+            $hash = Get-FileHash $file.FullName -Algorithm SHA256
+            "$($hash.Hash)  $($file.Name)"
+          }
+
+          $checksums | Set-Content SHA256SUMS.txt -Encoding ascii
+
+          $assets = @($files.FullName) + @("SHA256SUMS.txt")
+
+          gh release create $env:GITHUB_REF_NAME @assets `
+            --verify-tag `
+            --title "OctoDesk $env:GITHUB_REF_NAME" `
+            --generate-notes `
+            --draft
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to create GitHub Release."
+          }
